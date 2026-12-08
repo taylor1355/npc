@@ -73,6 +73,8 @@ Model what action this person would naturally take given the working memory you 
 The action name must exactly match one of the available action names.
 Include any required parameters for the chosen action.
 
+**Asking a container for a kind.** `interact_with` accepts an optional `request_type`, an item kind, to take that kind from a container rather than whatever comes first. "Containers you remember" lists what you believe each holds, as of when you last looked; it may have changed since. Asking for a kind you do not believe is there is refused; omit `request_type` to look or take without naming one.
+
 **Using the Goal Options menu.** When a "Goal Options" section appears below, it lists the concrete moves this person's subconscious has already sized up, each with an `option_id` and a score. If the action you choose is one of those entries, copy its `option_id` verbatim into `selected_option_id`, make the action and parameters describe that option's first step exactly, and give a one-sentence `selection_rationale`; the simulation uses that id to recover details the action alone cannot carry. You are equally free to act off-menu (responding to a bid, acting within an interaction, or doing something the menu never offered) — in that case omit `selected_option_id` entirely. Option ids are only valid for this one decision; never reuse one from memory.
 
 ### 4. Optionally request domain evidence

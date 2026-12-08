@@ -1989,13 +1989,106 @@ class InventoryObservation(BaseModel):
 KNOWN_ENTITY_MEMORY_CONTRACT_VERSIONS = frozenset({1})
 
 
+class ContentsKind(BaseModel):
+    """One kind of item a remembered container is believed to hold.
+
+    Wire producer: ``entity_memory_observation.gd::ContentsView.KindRow``.
+    ``shelf_minutes_left`` is OMITTED on the wire for a kind that keeps (JSON has
+    no infinity), so ``None`` means "keeps", never "unknown". Undeclared keys
+    degrade (logged, dropped) as for every row of this block.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _degrade_on_additive_keys(cls, data):
+        return shed_undeclared_keys(
+            cls, data, level=logging.WARNING, context="additive contents-kind key(s)"
+        )
+
+    type_id: str
+    count: int
+    unit_quality: float = 1.0
+    shelf_minutes_left: float | None = None
+
+
+class ContentsNamed(BaseModel):
+    """One named unit (a copy, a started work) believed inside a container."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _degrade_on_additive_keys(cls, data):
+        return shed_undeclared_keys(
+            cls, data, level=logging.WARNING, context="additive contents-named key(s)"
+        )
+
+    item_id: str
+    type_id: str
+    title: str = ""
+
+
+class ContainerContents(BaseModel):
+    """What this NPC BELIEVES a remembered container holds (NPC-2419).
+
+    Wire producer: ``entity_memory_observation.gd::ContentsView``. It is the
+    NPC's belief as of ``looked_minutes_ago``, never live stock: the container
+    may hold more, less, or nothing now, which is exactly what the mind cannot
+    know. ``more`` is True when a simulation-side cap dropped a kind or named
+    unit, so the lists are then a floor and the absence of a kind proves nothing.
+
+    Absence is carried by ``RememberedEntity.contents`` being ``None`` (never
+    reached into); a present object with empty ``kinds`` is "believed empty".
+    The two are different beliefs and must never be collapsed.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _degrade_on_additive_keys(cls, data):
+        return shed_undeclared_keys(
+            cls, data, level=logging.WARNING, context="additive container-contents key(s)"
+        )
+
+    looked_minutes_ago: int = 0
+    firsthand: bool = True
+    units: int = 0
+    more: bool = False
+    kinds: list[ContentsKind] = Field(default_factory=list)
+    named: list[ContentsNamed] = Field(default_factory=list)
+
+    def believed_type_ids(self) -> set[str]:
+        """Every kind believed inside, loose kinds and named units alike."""
+        return {kind.type_id for kind in self.kinds} | {unit.type_id for unit in self.named}
+
+    def render_summary(self) -> str:
+        """Short clause: "believed to hold 2 apple, 1 bread; you looked 12m ago"."""
+        held = ", ".join(f"{kind.count} {kind.type_id}" for kind in self.kinds) or "nothing"
+        if self.named:
+            titled = ", ".join(f"'{unit.title or unit.type_id}'" for unit in self.named)
+            held = titled if held == "nothing" else f"{held}, titled {titled}"
+        line = f"believed to hold {held}"
+        if self.more:
+            line += " and more"
+        how = (
+            f"you looked {self.looked_minutes_ago}m ago"
+            if self.firsthand
+            else f"someone told you, as seen {self.looked_minutes_ago}m ago"
+        )
+        return f"{line}; {how}"
+
+
 class RememberedEntity(BaseModel):
     """One thing this NPC remembers but may no longer see.
 
     Wire producer: the simulation's ``EntityMemoryObservation.Remembered.to_dict``
     (``src/minds/observations/entity_memory_observation.gd``, NPC-1504) --
-    exactly ``entity_id`` / ``name`` / ``last_cell`` / ``present`` /
-    ``age_minutes``, all five emitted on every row. Deliberately NOT the scoring
+    ``entity_id`` / ``name`` / ``last_cell`` / ``present`` / ``age_minutes``, all
+    five emitted on every row, plus an optional ``contents`` belief on containers
+    the NPC has reached into (NPC-2419). Deliberately NOT the scoring
     surface (confidence, expected yields, interaction names): those stay
     simulation-side on ``EntityDescriptor``.
 
@@ -2029,6 +2122,9 @@ class RememberedEntity(BaseModel):
     present: bool
     #: Game minutes since this NPC last saw it.
     age_minutes: int
+    #: What it believes the thing holds. ``None`` = never reached into (the key is
+    #: absent on the wire); an object with empty ``kinds`` = believed empty.
+    contents: ContainerContents | None = None
 
 
 class EntityMemoryObservation(BaseModel):
@@ -2059,6 +2155,35 @@ class EntityMemoryObservation(BaseModel):
     contract_version: int = 1
     remembered: list[RememberedEntity] = Field(default_factory=list)
     known_total: int = 0
+
+    def contents_for(self, entity_id: str) -> ContainerContents | None:
+        """The contents belief for one remembered entity, ``None`` if it holds none."""
+        for row in self.remembered:
+            if row.entity_id == entity_id:
+                return row.contents
+        return None
+
+    def render_summary(self) -> str:
+        """Containers whose contents this NPC believes it knows; "" when none.
+
+        Only rows carrying a ``contents`` belief render: the rest of the block is a
+        planning input the simulation already scored, and rendering every memory
+        would spend per-cycle prompt budget on things the NPC has no reason to act
+        on. A row whose ``present`` is False is skipped too: an arrival found the
+        container gone, so what it once held is not a belief worth offering.
+        """
+        lines = []
+        for row in self.remembered:
+            if row.contents is None or not row.present:
+                continue
+            x, y = row.last_cell
+            lines.append(
+                f"  - {row.name or row.entity_id} (ID: {row.entity_id}, last seen at [{x}, {y}]): "
+                f"{row.contents.render_summary()}"
+            )
+        if not lines:
+            return ""
+        return "Containers you remember (beliefs, may be out of date):\n" + "\n".join(lines)
 
     @model_validator(mode="before")
     @classmethod
@@ -2508,6 +2633,14 @@ class Observation(BaseModel):
             if place_text:
                 parts.append(place_text)
 
+        # Believed container contents, only for containers the NPC has reached into
+        # (NPC-2419); absent otherwise, so an observation without any is
+        # byte-identical to the earlier rendering.
+        if self.entity_memory:
+            memory_text = self.entity_memory.render_summary()
+            if memory_text:
+                parts.append(memory_text)
+
         if self.query_result is not None:
             here_zone_id = (
                 self.place.current_place.zone_id
@@ -2868,6 +3001,16 @@ class Observation(BaseModel):
                         "entity_id": f"Target entity ID (use: {entity.entity_id})",
                         "interaction_name": f"Interaction type (use: {interaction_name})",
                     }
+                    # Optional kind to ask for, offered only where this NPC holds a
+                    # contents belief to ask against; elsewhere the general rule in
+                    # the reflection prompt covers it, so no per-action token cost.
+                    if self.entity_memory is not None and (
+                        self.entity_memory.contents_for(entity.entity_id) is not None
+                    ):
+                        params["request_type"] = (
+                            "Optional item kind to ask for, e.g. one of the kinds you "
+                            "believe it holds; omit to ask for nothing in particular"
+                        )
 
                     # Add needs info if available
                     needs_filled = interaction_data.get("needs_filled", [])

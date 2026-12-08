@@ -196,6 +196,7 @@ def wire_remembered_entity(
     last_cell: tuple[int, int],
     present: bool = True,
     age: int = 0,
+    contents: dict | None = None,
 ) -> dict:
     """One ``entity_memory.remembered`` row, verbatim from the wire.
 
@@ -204,12 +205,42 @@ def wire_remembered_entity(
     ``origin/main`` @ ``56e6df500``): exactly ``entity_id``, ``name``,
     ``last_cell`` as a two-element LIST, ``present`` and ``age_minutes``.
     """
-    return {
+    row = {
         "entity_id": entity_id,
         "name": name,
         "last_cell": [last_cell[0], last_cell[1]],
         "present": present,
         "age_minutes": age,
+    }
+    # Omitted, never emitted empty, when nothing is believed (NPC-2419): a
+    # container never reached into is not a container believed empty.
+    if contents is not None:
+        row["contents"] = contents
+    return row
+
+
+def wire_contents(
+    kinds: list[tuple[str, int]] | None = None,
+    looked: int = 12,
+    firsthand: bool = True,
+    more: bool = False,
+    named: list[tuple[str, str, str]] | None = None,
+) -> dict:
+    """A remembered row's ``contents`` object, verbatim from the wire.
+
+    Transcribed from ``entity_memory_observation.gd::ContentsView.to_dict``
+    (simulation ``a4001c473``). ``kinds`` are ``(type_id, count)``; ``named`` are
+    ``(item_id, type_id, title)``. ``shelf_minutes_left`` is omitted, as the wire
+    does for a kind that keeps.
+    """
+    kind_rows = [{"type_id": t, "count": c, "unit_quality": 0.9} for t, c in (kinds or [])]
+    return {
+        "looked_minutes_ago": looked,
+        "firsthand": firsthand,
+        "units": sum(c for _, c in (kinds or [])) + len(named or []),
+        "more": more,
+        "kinds": kind_rows,
+        "named": [{"item_id": i, "type_id": t, "title": ti} for i, t, ti in (named or [])],
     }
 
 

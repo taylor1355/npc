@@ -117,6 +117,26 @@ class ActivityLockedError(ActionValidationError):
         super().__init__(f"Action '{action_type}' cannot start because {reason}.")
 
 
+class RequestTypeNotBelievedError(ActionValidationError):
+    """A ``request_type`` the target's remembered contents do not list (NPC-2419).
+
+    Soft by design: it fires only against a firsthand-or-told BELIEF that lists
+    kinds and is not truncated, so it never claims the container lacks the kind,
+    only that this NPC has no reason to expect it. Omitting ``request_type``
+    stays legal, which is how a mind looks again without asking for anything.
+    """
+
+    def __init__(self, request_type: str, entity_id: str, believed: list[str]):
+        self.request_type = request_type
+        self.entity_id = entity_id
+        self.believed_types = believed
+        super().__init__(
+            f"request_type '{request_type}' is not among what you believe '{entity_id}' "
+            f"holds ({', '.join(believed)}). Ask for one of those, or omit request_type "
+            "to take or look without naming a kind."
+        )
+
+
 class InvalidSelectedOptionError(ActionValidationError):
     """The selected option handle or its echoed first action is invalid."""
 

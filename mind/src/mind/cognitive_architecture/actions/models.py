@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 from pydantic import BaseModel, Field, ValidationInfo, model_validator
 
 from mind.cognitive_architecture.actions.exceptions import (
+    ActionValidationError,
     ActivityLockedError,
     InvalidEntityError,
     InvalidInteractionError,
@@ -15,6 +16,7 @@ from mind.cognitive_architecture.actions.exceptions import (
     MutuallyExclusiveParametersError,
     NoAdvertisedParameterError,
     RemarkElementError,
+    RequestTypeNotBelievedError,
     UnexpectedActionParameterError,
     UnknownPlaceHandleError,
     UnknownReferenceHandleError,
@@ -298,6 +300,37 @@ class Action(BaseModel):
                     interaction_name, entity_id, list(entity.interactions.keys())
                 )
 
+        self._validate_request_type(observation, entity_id)
+
+    def _validate_request_type(self, observation, entity_id: str):
+        """Softly check an optional ``request_type`` against the believed contents.
+
+        Absent or null asks for nothing in particular. A present kind is refused
+        only when the target's remembered contents LIST kinds, are not truncated
+        (``more``), and the kind is not among them: that is a request the NPC has
+        no reason to expect to fill, and the refusal names what it does believe.
+        A container never reached into (no belief), believed empty, or believed
+        only partly gets the benefit of the doubt, because the belief is a past
+        look and asking is how an NPC finds out. Whether the kind exists at all is
+        the simulation's check (``McpActionParser``), not duplicated here.
+        """
+        request_type = self.parameters.get("request_type")
+        if request_type is None:
+            return
+        if not isinstance(request_type, str):
+            raise ActionValidationError(
+                f"request_type must be an item kind string or omitted, got {request_type!r}"
+            )
+        request_type = request_type.strip()
+        if not request_type or observation.entity_memory is None:
+            return
+        contents = observation.entity_memory.contents_for(entity_id)
+        if contents is None or contents.more:
+            return
+        believed = sorted(contents.believed_type_ids())
+        if believed and request_type not in believed:
+            raise RequestTypeNotBelievedError(request_type, entity_id, believed)
+
     def _validate_selected_option(self, observation):
         """Require an option echo to resolve and describe the same first step.
 
@@ -344,7 +377,18 @@ class Action(BaseModel):
 
     @staticmethod
     def _parameters_match(actual: dict, expected: dict) -> bool:
-        """Compare wire parameters while treating tuples and lists alike."""
+        """Compare wire parameters while treating tuples and lists alike.
+
+        ``request_type`` follows the simulation's own echo rule
+        (``plan_execution.gd::_same_action``): a kind on only one side agrees,
+        because a menu step may name no kind while the pick asks for one (the
+        step's own request stays authoritative simulation-side) and the reverse;
+        two different kinds disagree. A null or empty kind is no kind.
+        """
+        actual, expected = dict(actual), dict(expected)
+        kinds = [params.pop("request_type", None) or None for params in (actual, expected)]
+        if kinds[0] is not None and kinds[1] is not None:
+            actual["request_type"], expected["request_type"] = kinds
 
         def normalize(value):
             if isinstance(value, (list, tuple)):
