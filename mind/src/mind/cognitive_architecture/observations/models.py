@@ -2076,7 +2076,7 @@ class ContainerContents(BaseModel):
         how = (
             f"you looked {self.looked_minutes_ago}m ago"
             if self.firsthand
-            else f"someone told you, as seen {self.looked_minutes_ago}m ago"
+            else f"told to you; last seen {self.looked_minutes_ago}m ago"
         )
         return f"{line}; {how}"
 
@@ -2157,10 +2157,14 @@ class EntityMemoryObservation(BaseModel):
     known_total: int = 0
 
     def contents_for(self, entity_id: str) -> ContainerContents | None:
-        """The contents belief for one remembered entity, ``None`` if it holds none."""
+        """The contents belief for one remembered entity, ``None`` if it holds none.
+
+        A row found no longer there (``present`` False) holds none, the same rule
+        ``render_summary`` applies, so what is shown, advertised and validated agree.
+        """
         for row in self.remembered:
             if row.entity_id == entity_id:
-                return row.contents
+                return row.contents if row.present else None
         return None
 
     def render_summary(self) -> str:

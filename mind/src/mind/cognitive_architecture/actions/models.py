@@ -303,26 +303,30 @@ class Action(BaseModel):
         self._validate_request_type(observation, entity_id)
 
     def _validate_request_type(self, observation, entity_id: str):
-        """Softly check an optional ``request_type`` against the believed contents.
+        """Normalize ``request_type`` (strip; blank means no kind) and check it softly.
 
-        Absent or null asks for nothing in particular. A present kind is refused
-        only when the target's remembered contents LIST kinds, are not truncated
-        (``more``), and the kind is not among them: that is a request the NPC has
-        no reason to expect to fill, and the refusal names what it does believe.
-        A container never reached into (no belief), believed empty, or believed
-        only partly gets the benefit of the doubt, because the belief is a past
-        look and asking is how an NPC finds out. Whether the kind exists at all is
-        the simulation's check (``McpActionParser``), not duplicated here.
+        The normalized value is written back, so what is validated is what is sent.
+        A kind is refused only when the target's present, remembered contents list
+        kinds, are not truncated (``more``), and omit it. No belief, an empty
+        belief or a truncated one is allowed: a past look does not prove what is
+        there now. Whether the kind exists at all is not checked here.
         """
-        request_type = self.parameters.get("request_type")
+        if "request_type" not in self.parameters:
+            return
+        request_type = self.parameters["request_type"]
         if request_type is None:
+            del self.parameters["request_type"]
             return
         if not isinstance(request_type, str):
             raise ActionValidationError(
                 f"request_type must be an item kind string or omitted, got {request_type!r}"
             )
         request_type = request_type.strip()
-        if not request_type or observation.entity_memory is None:
+        if not request_type:
+            del self.parameters["request_type"]
+            return
+        self.parameters["request_type"] = request_type
+        if observation.entity_memory is None:
             return
         contents = observation.entity_memory.contents_for(entity_id)
         if contents is None or contents.more:
@@ -379,14 +383,14 @@ class Action(BaseModel):
     def _parameters_match(actual: dict, expected: dict) -> bool:
         """Compare wire parameters while treating tuples and lists alike.
 
-        ``request_type`` follows the simulation's own echo rule
-        (``plan_execution.gd::_same_action``): a kind on only one side agrees,
-        because a menu step may name no kind while the pick asks for one (the
-        step's own request stays authoritative simulation-side) and the reverse;
-        two different kinds disagree. A null or empty kind is no kind.
+        ``request_type``: a kind on only one side agrees, two different kinds
+        disagree, and a null, empty or whitespace-only kind is no kind.
         """
         actual, expected = dict(actual), dict(expected)
-        kinds = [params.pop("request_type", None) or None for params in (actual, expected)]
+        kinds = [
+            (kind.strip() if isinstance(kind, str) else kind) or None
+            for kind in (params.pop("request_type", None) for params in (actual, expected))
+        ]
         if kinds[0] is not None and kinds[1] is not None:
             actual["request_type"], expected["request_type"] = kinds
 

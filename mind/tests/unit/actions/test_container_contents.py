@@ -1,8 +1,6 @@
 """Remembered container contents and ``INTERACT_WITH.request_type`` (NPC-2419).
 
-Wire shapes are transcribed from the simulation's ``entity_memory_observation.gd``
-(``ContentsView``) and ``interact_with_action.gd``/``mcp_action_parser.gd`` at
-simulation ``a4001c473``. A ``contents`` object is the NPC's BELIEF: absent means
+Wire shapes follow the simulation's ``ContentsView``. A ``contents`` object is the NPC's BELIEF: absent means
 never reached into, present-with-empty-kinds means believed empty.
 """
 
@@ -111,9 +109,13 @@ class TestContentsRendering:
         assert "believed to hold 2 apple, 1 bread; you looked 12m ago" in text
         assert CRATE in text
 
+    def test_kinds_and_named_units_render_together(self):
+        contents = wire_contents([("apple", 2)], named=[("book_9", "book", "Tales")])
+        assert "believed to hold 2 apple, titled 'Tales'; you looked" in str(_observation(contents))
+
     def test_hearsay_is_marked(self):
         text = str(_observation(wire_contents([("apple", 1)], looked=30, firsthand=False)))
-        assert "someone told you, as seen 30m ago" in text
+        assert "told to you; last seen 30m ago" in text
 
     def test_believed_empty_renders_nothing_held(self):
         text = str(_observation(wire_contents([], looked=5)))
@@ -202,7 +204,7 @@ class TestRequestTypeValidation:
 
 
 class TestOptionEchoMatchesRequestType:
-    """``_parameters_match`` mirrors ``plan_execution.gd::_same_action``'s kind rule."""
+    """``_parameters_match``: a kind on one side only agrees; two kinds must be equal."""
 
     match = staticmethod(Action._parameters_match)
     base = {"entity_id": "chair_uuid_123", "interaction_name": "sit"}
@@ -268,3 +270,52 @@ class TestOptionEchoMatchesRequestType:
             context={"state": state},
         )
         assert action.selected_option_id == "rest:0"
+
+
+class TestRequestTypeNormalization:
+    def test_padded_kind_is_stripped_and_written_back(self):
+        action = _interact(_observation(wire_contents([("apple", 1)])), request_type=" apple ")
+        assert action.parameters["request_type"] == "apple"
+
+    def test_padded_unlisted_kind_is_still_refused(self):
+        with pytest.raises(ValidationError, match="not among what you believe"):
+            _interact(_observation(wire_contents([("apple", 1)])), request_type=" candle ")
+
+    @pytest.mark.parametrize("blank", ["", "   "])
+    def test_blank_kind_means_no_kind_and_is_dropped(self, blank):
+        action = _interact(_observation(wire_contents([("apple", 1)])), request_type=blank)
+        assert "request_type" not in action.parameters
+
+    def test_match_ignores_surrounding_whitespace(self):
+        match = Action._parameters_match
+        assert match({"request_type": " apple "}, {"request_type": "apple"})
+        assert match({"request_type": "  "}, {"request_type": "apple"})
+        assert not match({"request_type": " apple "}, {"request_type": "bread"})
+
+
+class TestDisprovedContainer:
+    def _obs(self):
+        row = wire_remembered_entity(
+            CRATE, "a crate", (3, 4), present=False, contents=wire_contents([("apple", 1)])
+        )
+        obs = _observation(None, remembered=False)
+        obs.entity_memory = Observation.model_validate(
+            {
+                "entity_id": "n",
+                "current_simulation_time": 1,
+                "entity_memory": wire_entity_memory_block([row]),
+            }
+        ).entity_memory
+        return obs
+
+    def test_no_contents_belief_is_offered_for_a_gone_container(self):
+        assert self._obs().entity_memory.contents_for(CRATE) is None
+
+    def test_request_type_is_not_advertised(self):
+        actions = self._obs().get_available_actions()
+        assert (
+            "request_type" not in next(a for a in actions if a.name == "interact_with").parameters
+        )
+
+    def test_any_kind_is_allowed_since_nothing_was_shown(self):
+        _interact(self._obs(), request_type="candle")

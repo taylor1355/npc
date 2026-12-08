@@ -229,7 +229,7 @@ def wire_contents(
     """A remembered row's ``contents`` object, verbatim from the wire.
 
     Transcribed from ``entity_memory_observation.gd::ContentsView.to_dict``
-    (simulation ``a4001c473``). ``kinds`` are ``(type_id, count)``; ``named`` are
+    (the simulation's ``ContentsView.to_dict``). ``kinds`` are ``(type_id, count)``; ``named`` are
     ``(item_id, type_id, title)``. ``shelf_minutes_left`` is omitted, as the wire
     does for a kind that keeps.
     """
