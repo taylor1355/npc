@@ -790,6 +790,23 @@ class GoalStepFactors(BaseModel):
     hope: float = Field(default=1.0, gt=0.0, le=1.0)
     time_discount: float = Field(default=1.0, ge=0.0)
     sunk_progress: float = Field(default=1.0, ge=0.0)
+    #: Product of the step's commitment terms (leaving a held step for this one);
+    #: ``1.0`` when she leaves nothing. Never ``0``: a refused value would drop
+    #: the whole observation.
+    commitment: float = Field(default=1.0, gt=0.0, le=1.0)
+
+
+class CommitmentTerm(BaseModel):
+    """One step she would be leaving by taking this row: the factor it
+    contributes to ``factors.commitment`` and the share of that step's stake
+    she believes the row loses."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    entity_id: str
+    interaction_name: str
+    factor: float = Field(gt=0.0, le=1.0)
+    loss_share: float = Field(ge=0.0, le=1.0)
 
 
 class GoalOptionStep(BaseModel):
@@ -814,6 +831,11 @@ class GoalOptionStep(BaseModel):
     factors: GoalStepFactors | None = None
     step_score: float
     projected: bool = False
+    #: Per-commitment breakdown behind ``factors.commitment``; absent when the
+    #: row leaves no commitment.
+    commitment_terms: list[CommitmentTerm] | None = None
+    #: How long the row takes her away from her commitments, in game minutes.
+    away_minutes: float | None = Field(default=None, ge=0.0)
 
     @model_validator(mode="after")
     def _factors_required_unless_projected(self) -> "GoalOptionStep":
@@ -860,6 +882,28 @@ class GoalOption(BaseModel):
     confidence: float | None = None
 
 
+class Commitment(BaseModel):
+    """A step she holds with a due time (``live``) or has set aside (``parked``).
+
+    Minutes are relative to the observation and as she last saw it, so out of
+    sight they run from her own clock. The simulation omits the keep keys
+    (``spoils_in_minutes``, ``lost_in_minutes``) when the step declares no keep,
+    and ``last_seen_cell`` while she has never seen the provider, so those three
+    are optional here and absent means unknown, not zero.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    interaction_name: str
+    entity_id: str
+    goal_template_id: str
+    state: Literal["live", "parked"]
+    due_in_minutes: float = Field(ge=0.0)
+    spoils_in_minutes: float | None = Field(default=None, ge=0.0)
+    lost_in_minutes: float | None = Field(default=None, ge=0.0)
+    last_seen_cell: tuple[int, int] | None = None
+
+
 # Goal-block wire versions this model set knows how to read. An unknown
 # version degrades (warn + best-effort parse), never raises: a future sim must
 # not be able to kill the decision cycle by bumping a version number.
@@ -898,6 +942,7 @@ class GoalObservation(BaseModel):
     goals: list[GoalSummary] = Field(default_factory=list)
     options: list[GoalOption] = Field(default_factory=list)
     option_total: int = 0
+    commitments: list[Commitment] = Field(default_factory=list)
 
     @model_validator(mode="before")
     @classmethod
