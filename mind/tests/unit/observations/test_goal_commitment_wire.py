@@ -1,14 +1,9 @@
-"""Commitment keys on the goal wire, as the simulation's ``goal_observation.gd`` emits them.
-
-``Commitment.to_dict`` omits ``spoils_in_minutes`` / ``lost_in_minutes`` when the
-step declares no keep and ``last_seen_cell`` (a two-element list) while the
-provider was never seen, so those are optional. Every nested model is
-``extra="forbid"``, so a stray key refuses the whole goal observation.
-"""
+"""Commitment keys on the goal wire, as the simulation emits them, and their prompt rendering."""
 
 import pytest
 from pydantic import ValidationError
 
+from mind.cognitive_architecture.nodes.formatting import format_goal_options
 from mind.cognitive_architecture.observations import GoalObservation
 
 FULL_COMMITMENT = {
@@ -111,3 +106,67 @@ def test_unknown_key_in_commitment_term_is_rejected():
 def test_commitment_rejects_out_of_domain_values(bad):
     with pytest.raises(ValidationError):
         GoalObservation.model_validate(_goal(commitments=[{**FULL_COMMITMENT, **bad}]))
+
+
+def _step_with(**changes):
+    return {**STEP, **changes}
+
+
+def _factors_with(**changes):
+    return {**STEP["factors"], **changes}
+
+
+def _term_with(**changes):
+    return {**STEP["commitment_terms"][0], **changes}
+
+
+@pytest.mark.parametrize(
+    "step",
+    [
+        _step_with(factors=_factors_with(commitment=0.0)),
+        _step_with(factors=_factors_with(commitment=1.01)),
+        _step_with(commitment_terms=[_term_with(factor=0.0)]),
+        _step_with(commitment_terms=[_term_with(factor=1.5)]),
+        _step_with(commitment_terms=[_term_with(loss_share=-0.1)]),
+        _step_with(commitment_terms=[_term_with(loss_share=1.1)]),
+        _step_with(away_minutes=-1.0),
+    ],
+    ids=[
+        "commitment_zero",
+        "commitment_over_one",
+        "term_factor_zero",
+        "term_factor_over_one",
+        "loss_share_negative",
+        "loss_share_over_one",
+        "away_negative",
+    ],
+)
+def test_step_rejects_out_of_domain_commitment_values(step):
+    with pytest.raises(ValidationError):
+        GoalObservation.model_validate(_goal(step))
+
+
+@pytest.mark.parametrize("key", ["spoils_in_minutes", "lost_in_minutes"])
+def test_commitment_rejects_negative_keep_minutes(key):
+    with pytest.raises(ValidationError):
+        GoalObservation.model_validate(_goal(commitments=[{**FULL_COMMITMENT, key: -1.0}]))
+
+
+def test_prompt_renders_commitment_factor_terms_away_and_block():
+    text = format_goal_options(
+        GoalObservation.model_validate(_goal(commitments=[FULL_COMMITMENT, MINIMAL_COMMITMENT]))
+    )
+    assert "commitment 0.50" in text
+    assert "leaving cook at stove_1 (factor 0.50, loses 50% of its stake)" in text
+    assert "takes you away for 15 min" in text
+    assert "Commitments:" in text
+    assert "- cook at stove_1 (live): due in 12.5 min, spoils in 30 min, lost in 60 min" in text
+    assert text.endswith("- cook at stove_1 (parked): due in 0 min")
+
+
+def test_prompt_without_commitments_is_unchanged():
+    step = {k: v for k, v in STEP.items() if k not in ("commitment_terms", "away_minutes")}
+    step["factors"] = {k: v for k, v in STEP["factors"].items() if k != "commitment"}
+    text = format_goal_options(GoalObservation.model_validate(_goal(step)))
+    assert "commitment" not in text.lower()
+    assert "away" not in text
