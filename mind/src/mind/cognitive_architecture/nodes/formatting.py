@@ -196,6 +196,10 @@ def format_goal_options(goal: GoalObservation | None) -> str:
     reflex tier's softmax samples from. Options are rendered in the wire's
     score-descending order, one headline line per option plus one line per step
     (steps carry the goal each serves, so a multi-goal plan reads as a chain).
+    A step that would leave held commitments is followed by one line per
+    commitment term (what she leaves, its factor and loss share) and, when
+    known, a line for the minutes it takes her away. A ``Commitments:`` block
+    from ``format_commitments`` closes the text when she holds any.
 
     Written against the contract's GENERAL plan shape: multiple segments and
     steps per option render as successive step lines, even though the tier-0
@@ -265,8 +269,11 @@ def format_goal_options(goal: GoalObservation | None) -> str:
 def format_commitments(goal: GoalObservation | None) -> str:
     """Render the steps the NPC is holding or has set aside, or "" when none.
 
-    Minutes are as she last saw them, so out of sight they run from her own
-    clock. The spoil and loss clauses appear only when the step declares a keep.
+    ``due_in_minutes``, ``spoils_in_minutes`` and ``lost_in_minutes`` are game
+    minutes from the moment the observation was built, never negative (a
+    minute that has passed reads 0). They are the NPC's belief: out of sight
+    they are counted down from what she last saw, so they can be wrong. The
+    spoil and loss clauses appear only when the step declares a keep.
     """
     if goal is None or not goal.commitments:
         return ""
