@@ -812,8 +812,8 @@ class CommitmentTerm(BaseModel):
 class GoalOptionStep(BaseModel):
     """One step of one plan segment. ``step_score`` equals the product of the
     factors (urgency x utility x responsiveness x policy_modifier x hope x
-    time_discount x sunk_progress x commitment), and equals the option's ``score`` while
-    options are single-step.
+    time_discount x sunk_progress x commitment), and equals the option's
+    ``score`` while options are single-step.
 
     A PROJECTED step (``projected`` true, chain index 1 and up) is what the plan
     does after step 0: never executed this cycle, priced only through step 0's
