@@ -170,3 +170,12 @@ def test_prompt_without_commitments_is_unchanged():
     text = format_goal_options(GoalObservation.model_validate(_goal(step)))
     assert "commitment" not in text.lower()
     assert "away" not in text
+
+
+def test_prompt_renders_commitments_block_after_the_no_options_sentinel():
+    goal = GoalObservation.model_validate({"contract_version": 1, "commitments": [FULL_COMMITMENT]})
+    assert format_goal_options(goal).splitlines() == [
+        "No evaluated options this cycle.",
+        "Commitments:",
+        "  - cook at stove_1 (live): due in 12.5 min, spoils in 30 min, lost in 60 min",
+    ]

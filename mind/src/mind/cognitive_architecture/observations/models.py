@@ -885,8 +885,10 @@ class GoalOption(BaseModel):
 class Commitment(BaseModel):
     """A step she holds with a due time (``live``) or has set aside (``parked``).
 
-    Minutes are relative to the observation and as she last saw it, so out of
-    sight they run from her own clock. The simulation omits the keep keys
+    ``due_in_minutes``, ``spoils_in_minutes`` and ``lost_in_minutes`` are game
+    minutes from the moment the observation was built, never negative. They
+    are the NPC's belief: out of sight they are counted down from what she last
+    saw, so they can be wrong. The simulation omits the keep keys
     (``spoils_in_minutes``, ``lost_in_minutes``) when the step declares no keep,
     and ``last_seen_cell`` while she has never seen the provider, so those three
     are optional here and absent means unknown, not zero.
