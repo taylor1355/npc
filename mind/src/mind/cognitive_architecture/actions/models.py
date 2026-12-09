@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 from pydantic import BaseModel, Field, ValidationInfo, model_validator
 
 from mind.cognitive_architecture.actions.exceptions import (
+    ActionValidationError,
     ActivityLockedError,
     InvalidEntityError,
     InvalidInteractionError,
@@ -15,6 +16,7 @@ from mind.cognitive_architecture.actions.exceptions import (
     MutuallyExclusiveParametersError,
     NoAdvertisedParameterError,
     RemarkElementError,
+    RequestTypeNotBelievedError,
     UnexpectedActionParameterError,
     UnknownPlaceHandleError,
     UnknownReferenceHandleError,
@@ -298,6 +300,41 @@ class Action(BaseModel):
                     interaction_name, entity_id, list(entity.interactions.keys())
                 )
 
+        self._validate_request_type(observation, entity_id)
+
+    def _validate_request_type(self, observation, entity_id: str):
+        """Normalize ``request_type`` (strip; blank means no kind) and check it softly.
+
+        The normalized value is written back, so what is validated is what is sent.
+        A kind is refused only when the target's present, remembered contents list
+        kinds, are not truncated (``more``), and omit it. No belief, an empty
+        belief or a truncated one is allowed: a past look does not prove what is
+        there now. Whether the kind exists at all is not checked here.
+        """
+        if "request_type" not in self.parameters:
+            return
+        request_type = self.parameters["request_type"]
+        if request_type is None:
+            del self.parameters["request_type"]
+            return
+        if not isinstance(request_type, str):
+            raise ActionValidationError(
+                f"request_type must be an item kind string or omitted, got {request_type!r}"
+            )
+        request_type = request_type.strip()
+        if not request_type:
+            del self.parameters["request_type"]
+            return
+        self.parameters["request_type"] = request_type
+        if observation.entity_memory is None:
+            return
+        contents = observation.entity_memory.contents_for(entity_id)
+        if contents is None or contents.more:
+            return
+        believed = sorted(contents.believed_type_ids())
+        if believed and request_type not in believed:
+            raise RequestTypeNotBelievedError(request_type, entity_id, believed)
+
     def _validate_selected_option(self, observation):
         """Require an option echo to resolve and describe the same first step.
 
@@ -344,7 +381,18 @@ class Action(BaseModel):
 
     @staticmethod
     def _parameters_match(actual: dict, expected: dict) -> bool:
-        """Compare wire parameters while treating tuples and lists alike."""
+        """Compare wire parameters while treating tuples and lists alike.
+
+        ``request_type``: a kind on only one side agrees, two different kinds
+        disagree, and a null, empty or whitespace-only kind is no kind.
+        """
+        actual, expected = dict(actual), dict(expected)
+        kinds = [
+            (kind.strip() if isinstance(kind, str) else kind) or None
+            for kind in (params.pop("request_type", None) for params in (actual, expected))
+        ]
+        if kinds[0] is not None and kinds[1] is not None:
+            actual["request_type"], expected["request_type"] = kinds
 
         def normalize(value):
             if isinstance(value, (list, tuple)):
