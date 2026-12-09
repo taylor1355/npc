@@ -196,6 +196,10 @@ def format_goal_options(goal: GoalObservation | None) -> str:
     reflex tier's softmax samples from. Options are rendered in the wire's
     score-descending order, one headline line per option plus one line per step
     (steps carry the goal each serves, so a multi-goal plan reads as a chain).
+    A step that would leave held commitments is followed by one line per
+    commitment term (what she leaves, its factor and loss share) and, when
+    known, a line for the minutes it takes her away. A ``Commitments:`` block
+    from ``format_commitments`` closes the text when she holds any.
 
     Written against the contract's GENERAL plan shape: multiple segments and
     steps per option render as successive step lines, even though the tier-0
@@ -206,8 +210,10 @@ def format_goal_options(goal: GoalObservation | None) -> str:
     ``format_substrate_goal``. Scores stay raw simulation values throughout —
     the percent conversion is owned by the simulation tier.
     """
+    commitments = format_commitments(goal)
     if goal is None or not goal.options:
-        return "No evaluated options this cycle."
+        sentinel = "No evaluated options this cycle."
+        return f"{sentinel}\n{commitments}" if commitments else sentinel
 
     shown = len(goal.options)
     header = f"{shown} of {goal.option_total} evaluated options, best-scored first"
@@ -232,6 +238,7 @@ def format_goal_options(goal: GoalObservation | None) -> str:
                         ("hope", step.factors.hope),
                         ("time discount", step.factors.time_discount),
                         ("sunk progress", step.factors.sunk_progress),
+                        ("commitment", step.factors.commitment),
                     )
                     if value != 1.0
                 )
@@ -242,11 +249,45 @@ def format_goal_options(goal: GoalObservation | None) -> str:
                     f"{extras}"
                     f"step score {step.step_score:.2f}]"
                 )
+                for term in step.commitment_terms or []:
+                    lines.append(
+                        f"    leaving {term.interaction_name} at {term.entity_id} "
+                        f"(factor {term.factor:.2f}, loses {term.loss_share:.0%} of its stake)"
+                    )
+                if step.away_minutes is not None:
+                    lines.append(f"    takes you away for {step.away_minutes:g} min")
 
     if goal.option_total > shown:
         lines.append(
             f"({goal.option_total - shown} lower-scoring options exist but are not shown.)"
         )
+    if commitments:
+        lines.append(commitments)
+    return "\n".join(lines)
+
+
+def format_commitments(goal: GoalObservation | None) -> str:
+    """Render the steps the NPC is holding or has set aside, or "" when none.
+
+    ``due_in_minutes``, ``spoils_in_minutes`` and ``lost_in_minutes`` are game
+    minutes from the moment the observation was built, never negative (a
+    minute that has passed reads 0). They are the NPC's belief: out of sight
+    they are counted down from what she last saw, so they can be wrong. The
+    spoil and loss clauses appear only when the step declares a keep.
+    """
+    if goal is None or not goal.commitments:
+        return ""
+    lines = ["Commitments:"]
+    for commitment in goal.commitments:
+        line = (
+            f"  - {commitment.interaction_name} at {commitment.entity_id} "
+            f"({commitment.state}): due in {commitment.due_in_minutes:g} min"
+        )
+        if commitment.spoils_in_minutes is not None:
+            line += f", spoils in {commitment.spoils_in_minutes:g} min"
+        if commitment.lost_in_minutes is not None:
+            line += f", lost in {commitment.lost_in_minutes:g} min"
+        lines.append(line)
     return "\n".join(lines)
 
 
