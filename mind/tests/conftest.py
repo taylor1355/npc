@@ -35,6 +35,8 @@ _TEST_MIND_HOME = Path(tempfile.mkdtemp(prefix="mind-test-home-"))
     "OPENROUTER_API_KEY: 'test-dummy'\nPERPLEXITY_API_KEY: 'test-dummy'\n"
 )
 os.environ["MIND_HOME"] = str(_TEST_MIND_HOME)
+# A developer shell exporting this would turn every get_llm in the suite into a live call.
+os.environ.pop("MIND_LLM_PROVIDER", None)
 atexit.register(shutil.rmtree, _TEST_MIND_HOME, ignore_errors=True)
 
 import mind.cognitive_architecture.memory.vector_db_memory as vector_db_memory  # noqa: E402

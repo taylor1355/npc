@@ -18,6 +18,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Mount, Route
 
+from mind.apis.langchain_llm import PROVIDER_CLAUDE_SUBSCRIPTION, llm_provider
 from mind.logging_config import get_logger
 
 from .server import MCPServer
@@ -174,10 +175,12 @@ def main():
     args = parser.parse_args()
 
     # HTTP app construction is offline; credentials belong to server startup.
-    from mind.project_config import OPENROUTER_API_KEY
+    # A subscription-only server never calls OpenRouter; `auto` still falls back to it.
+    if llm_provider() != PROVIDER_CLAUDE_SUBSCRIPTION:
+        from mind.project_config import OPENROUTER_API_KEY
 
-    if not OPENROUTER_API_KEY:
-        raise ValueError("OPENROUTER_API_KEY must be set in project_config.py")
+        if not OPENROUTER_API_KEY:
+            raise ValueError("OPENROUTER_API_KEY must be set in project_config.py")
 
     # Configure logging to capture logs in memory
     # Set root logger to WARNING to suppress noisy dependency logs (OpenAI, uvicorn, etc.)

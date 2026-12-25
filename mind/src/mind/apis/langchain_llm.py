@@ -1,5 +1,8 @@
-"""LangChain LLM wrapper configured for OpenRouter"""
+"""LangChain LLM factory: OpenRouter by default, a Claude subscription on request"""
 
+import os
+
+from langchain_core.language_models import BaseChatModel
 from langchain_openai import ChatOpenAI
 
 from mind import constants
@@ -40,26 +43,74 @@ def supports_cache_control(model: str) -> bool:
     provider that rejects an unrecognised content-block key would otherwise
     take the whole decision down.
     """
-    return model in constants.CACHE_CONTROL_MODELS
+    return model in constants.CACHE_CONTROL_MODELS or model.startswith(
+        constants.SUBSCRIPTION_MODEL_PREFIX
+    )
 
 
-def get_llm(model: str, temperature: float = 0) -> ChatOpenAI:
-    """Get a configured LangChain LLM via OpenRouter
+# Which backend get_llm builds. Read per call, not at import.
+LLM_PROVIDER_ENV = "MIND_LLM_PROVIDER"
+PROVIDER_OPENROUTER = "openrouter"
+PROVIDER_CLAUDE_SUBSCRIPTION = "claude_subscription"
+PROVIDER_AUTO = "auto"
+LLM_PROVIDERS = (PROVIDER_OPENROUTER, PROVIDER_CLAUDE_SUBSCRIPTION, PROVIDER_AUTO)
+
+
+def llm_provider() -> str:
+    """The configured provider; a misspelt one raises instead of quietly spending money."""
+    provider = os.environ.get(LLM_PROVIDER_ENV, "").strip().lower() or PROVIDER_OPENROUTER
+    if provider not in LLM_PROVIDERS:
+        raise ValueError(
+            f"{LLM_PROVIDER_ENV}={provider!r} is not one of {', '.join(LLM_PROVIDERS)}"
+        )
+    return provider
+
+
+def get_llm(model: str, temperature: float = 0) -> BaseChatModel:
+    """Get a configured LangChain LLM from the provider ``MIND_LLM_PROVIDER`` names
+
+    ``openrouter`` (default) pays per token. ``claude_subscription`` runs on the Claude
+    subscription signed in under ``CLAUDE_CONFIG_DIR`` and needs no OpenRouter key.
+    ``auto`` uses the subscription while its quota is abundant and OpenRouter otherwise.
 
     Args:
-        model: Model identifier (use LangChainModel constants)
-        temperature: Sampling temperature (0.0 to 1.0), default 0 for deterministic output
+        model: Model identifier (use LangChainModel constants). The subscription maps it
+            to a Claude model; see ``subscription_llm.claude_model_for``.
+        temperature: Sampling temperature (0.0 to 1.0), default 0 for deterministic
+            output. OpenRouter only: the Claude CLI has no such control.
 
     Returns:
-        Configured ChatOpenAI instance pointing to OpenRouter, bounded by
-        LLM_REQUEST_TIMEOUT_SECONDS with client-level retry disabled — see the
-        constants above for why both are explicit rather than left to defaults.
+        A chat model bounded by LLM_REQUEST_TIMEOUT_SECONDS with client-level retry
+        disabled — see the constants above for why both are explicit rather than left
+        to defaults.
 
     Example:
         >>> from mind.apis.langchain_llm import get_llm, LangChainModel
         >>> llm = get_llm(LangChainModel.CLAUDE_SONNET)
         >>> response = llm.invoke("Hello!")
     """
+    provider = llm_provider()
+    if provider == PROVIDER_OPENROUTER:
+        return _get_openrouter_llm(model, temperature)
+
+    from mind.apis.subscription_llm import (
+        ClaudeSubscriptionChatModel,
+        SupplyRoutedChatModel,
+        claude_model_for,
+    )
+
+    if provider == PROVIDER_CLAUDE_SUBSCRIPTION:
+        return ClaudeSubscriptionChatModel(
+            model=claude_model_for(model), timeout=LLM_REQUEST_TIMEOUT_SECONDS
+        )
+    return SupplyRoutedChatModel(
+        model=model,
+        openrouter_factory=lambda: _get_openrouter_llm(model, temperature),
+        timeout=LLM_REQUEST_TIMEOUT_SECONDS,
+    )
+
+
+def _get_openrouter_llm(model: str, temperature: float) -> ChatOpenAI:
     # Pure cache-policy consumers must not load credentials; real construction still does.
     from mind.project_config import OPENROUTER_API_KEY
 
