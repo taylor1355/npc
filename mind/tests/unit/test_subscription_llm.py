@@ -18,6 +18,7 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.prompts import PromptTemplate
+from langchain_core.runnables import RunnableLambda
 from langchain_openai import ChatOpenAI
 from pydantic import BaseModel, ValidationError
 
@@ -421,6 +422,9 @@ class StubPaidModel(BaseChatModel):
         self.calls += 1
         return ChatResult(generations=[ChatGeneration(message=AIMessage(content="paid"))])
 
+    def with_structured_output(self, schema, **kwargs):
+        return self | RunnableLambda(lambda message: schema(queries=[message.content]))
+
 
 class TestProviderSwitch:
     @pytest.mark.parametrize("value", [None, "", "openrouter", " OpenRouter "])
@@ -534,4 +538,23 @@ class TestAutoRouting:
 
         cli.replies("free")
         assert (await router.ainvoke("hi")).content == "paid"
+        assert paid.calls == 2
+
+    @pytest.mark.parametrize("asynchronous", [True, False])
+    async def test_a_structured_chain_is_routed_per_call_with_the_same_fallback(
+        self, router, paid, quota, cli, monkeypatch, asynchronous
+    ):
+        monkeypatch.setattr(subscription_llm, "ROUTE_CACHE_SECONDS", 0.0)
+        chain = router.with_structured_output(Queries)
+
+        async def ask() -> list[str]:
+            reply = await chain.ainvoke("hi") if asynchronous else chain.invoke("hi")
+            return reply.queries
+
+        assert await ask() == ["paid"], "nothing measured yet"
+        quota(c1=reading(1.0, 40, now=time.time()))
+        cli.replies("ignored", structured_output={"queries": ["free"]})
+        assert await ask() == ["free"]
+        cli.replies("limit reached", is_error=True, code=1)
+        assert await ask() == ["paid"]
         assert paid.calls == 2

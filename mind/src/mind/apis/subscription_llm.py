@@ -657,7 +657,33 @@ class SupplyRoutedChatModel(BaseChatModel):
         return await self._paid()._agenerate(messages, stop, **kwargs)
 
     def with_structured_output(self, schema: dict | type, **kwargs: Any) -> Runnable:
-        """Delegates to whichever provider is current when the runnable is built."""
-        pool = self._current_pool()
-        llm = self._subscription(pool) if pool is not None else self._paid()
-        return llm.with_structured_output(schema, **kwargs)
+        """Routes each call, with the same fallback as a plain one.
+
+        Not at build time: a chain is built once and outlives a quota regime. A reply that
+        fails the schema raises as usual; only a failed subscription call falls back.
+        """
+
+        def invoke(value: Any) -> Any:
+            pool = self._current_pool()
+            if pool is not None:
+                try:
+                    return (
+                        self._subscription(pool)
+                        .with_structured_output(schema, **kwargs)
+                        .invoke(value)
+                    )
+                except (SubscriptionLLMError, TimeoutError) as error:
+                    self._note_failure(pool, error)
+            return self._paid().with_structured_output(schema, **kwargs).invoke(value)
+
+        async def ainvoke(value: Any) -> Any:
+            pool = self._current_pool()
+            if pool is not None:
+                try:
+                    llm = self._subscription(pool).with_structured_output(schema, **kwargs)
+                    return await llm.ainvoke(value)
+                except (SubscriptionLLMError, TimeoutError) as error:
+                    self._note_failure(pool, error)
+            return await self._paid().with_structured_output(schema, **kwargs).ainvoke(value)
+
+        return RunnableLambda(invoke, afunc=ainvoke)
