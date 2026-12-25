@@ -210,9 +210,9 @@ async def test_consolidate_memories(mcp_server, test_mind_config):
 
     # Manually add some daily memories for testing
     mind = mcp_server.minds["test_mind_001"]
-    from mind.cognitive_architecture.working_memory import NewMemory
+    from mind.cognitive_architecture.working_memory import FormedMemory
 
-    mind.daily_memories.append(NewMemory(content="Test memory", importance=5.0))
+    mind.daily_memories.append(FormedMemory(content="Test memory", importance=5.0))
 
     # Consolidate
     result = await mcp_server.mcp.call_tool("consolidate_memories", {"mind_id": "test_mind_001"})

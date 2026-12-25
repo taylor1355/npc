@@ -6,6 +6,10 @@ from typing import Self
 from mind.apis.langchain_llm import get_llm
 from mind.cognitive_architecture.dimension_catalogue import DimensionCatalogue
 from mind.cognitive_architecture.memory.vector_db_memory import VectorDBMemory
+from mind.cognitive_architecture.nodes.memory_consolidation import (
+    ConsolidationReport,
+    MemoryConsolidationNode,
+)
 from mind.cognitive_architecture.observations import (
     ConversationMessage,
     ConversationPartner,
@@ -17,6 +21,7 @@ from mind.cognitive_architecture.pipeline import CognitivePipeline
 from mind.cognitive_architecture.remark_catalogue import RemarkCatalogue
 from mind.cognitive_architecture.state import PipelineState
 from mind.cognitive_architecture.working_memory import FormedMemory, WorkingMemory
+from mind.constants import CONSOLIDATION_TOKEN_CEILING_PER_DAY, GAME_MINUTES_PER_DAY
 from mind.interfaces.mcp.models import MindConfig
 from mind.logging_config import get_logger
 
@@ -80,6 +85,22 @@ class Mind:
     # can be consolidated before it has ever decided, and that is genuinely
     # "unknown", not "time zero".
     last_simulation_time: int | None = None
+
+    # Consolidation tokens spent so far, as (game day, tokens): a mind that naps twice a
+    # day shares one daily ceiling between them.
+    consolidation_spend: tuple[int, int] = (0, 0)
+    last_consolidation: ConsolidationReport | None = None
+
+    @property
+    def billed_model(self) -> str:
+        """The model telemetry attributes spend to.
+
+        ``llm_model`` unless the provider served the call with something else, as the
+        subscription providers do: pricing those tokens as the configured slug would put
+        OpenRouter cost on the ledger for calls that cost nothing there.
+        """
+        billed = getattr(self.pipeline.llm, "billed_model", None)
+        return billed if isinstance(billed, str) else self.llm_model
 
     @classmethod
     def from_config(cls, mind_id: str, entity_id: str, config: MindConfig) -> Self:
@@ -188,6 +209,42 @@ class Mind:
             working_memory=working_memory,
             llm_model=config.llm_model,
         )
+
+    async def consolidate(self) -> int:
+        """Move the day's memories to long-term storage; returns how many were processed."""
+        timestamp = self.last_simulation_time
+        day = (timestamp or 0) // GAME_MINUTES_PER_DAY
+        spent = self.consolidation_spend[1] if self.consolidation_spend[0] == day else 0
+
+        # Taken out of the mind before the first await: a decision may finish while the
+        # LLM is thinking, and the memories it forms belong to the next consolidation.
+        batch, self.daily_memories = self.daily_memories, []
+        node = MemoryConsolidationNode(
+            self.memory_store,
+            write_timestamp=timestamp,
+            llm=self.pipeline.llm,
+            token_budget=CONSOLIDATION_TOKEN_CEILING_PER_DAY - spent,
+        )
+        # PipelineState requires an observation and consolidation has none, so this one is
+        # structural. The node reads only the entity id from it, for its log lines: the
+        # write time is passed explicitly, and place and cell ride on each memory's own
+        # formation stamp (NPC-1476).
+        state = PipelineState(
+            observation=Observation(
+                entity_id=self.entity_id, current_simulation_time=timestamp or 0
+            ),
+            personality_traits=self.traits,
+            daily_memories=batch,
+        )
+        try:
+            await node.process(state)
+        except BaseException:
+            # Cancelled or the store failed: keep the memories for the next attempt.
+            self.daily_memories = batch + self.daily_memories
+            raise
+        self.last_consolidation = node.report
+        self.consolidation_spend = (day, spent + node.report.usage.total_tokens)
+        return len(batch)
 
     def update_conversations(self, conversations: list) -> None:
         """Aggregate conversation updates into full history.
