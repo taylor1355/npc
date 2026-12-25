@@ -85,8 +85,26 @@ def _reply_speaker(state: "PipelineState", catalogue, parameters: dict) -> str |
     return speaker
 
 
+def _omitted_fixed_fields(state: "PipelineState", parameters: dict) -> dict:
+    """The named remark's fixed ``fields`` that the turn left unset."""
+    catalogue = getattr(state, "remark_catalogue", None)
+    observation = state.observation
+    if catalogue is None or observation is None or observation.status is None:
+        return {}
+    if not catalogue.applies_to(observation.status.act_parameter_hints()):
+        return {}
+    remark = catalogue.get(str(parameters.get(_wire_keys()[1], "")).strip())
+    if remark is None:
+        return {}
+    return {k: v for k, v in remark.fields.items() if not is_parameter_set(parameters.get(k))}
+
+
 def normalize_remark_reply(chosen_action: object, state: "PipelineState") -> object:
-    """Fill an omitted ``addressee_ids`` on a reply remark; return a new action dict.
+    """Fill what the named remark already determines; return a new action dict.
+
+    Two things: a parameter the remark fixes to one exact value (``fields``), and
+    the ``addressee_ids`` of a reply. Naming the remark is the choice; these only
+    restate it, so an omission is filled while a contradiction is left alone.
 
     The explicit normalization step run on the model's raw action before it is
     validated (validation itself never mutates). Anything it cannot place --
@@ -97,9 +115,15 @@ def normalize_remark_reply(chosen_action: object, state: "PipelineState") -> obj
         return chosen_action
     parameters = chosen_action.get("parameters")
     addressee_key = _wire_keys()[0]
-    if not isinstance(parameters, dict) or parameters.get(addressee_key):
+    if not isinstance(parameters, dict):
         return chosen_action
     if chosen_action.get("action") != ActionType.ACT_IN_INTERACTION.value:
+        return chosen_action
+    fixed = _omitted_fixed_fields(state, parameters)
+    if fixed:
+        parameters = {**parameters, **fixed}
+        chosen_action = {**chosen_action, "parameters": parameters}
+    if parameters.get(addressee_key):
         return chosen_action
     try:
         speaker = _reply_speaker(state, getattr(state, "remark_catalogue", None), parameters)

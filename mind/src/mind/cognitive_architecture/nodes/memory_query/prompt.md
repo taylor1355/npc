@@ -5,7 +5,7 @@ Your task is to formulate search queries over a person's long-term memory based 
 
 ## Task
 
-Given the person's current working memory and observation, formulate 3-5 diverse search queries.
+Given the person's current working memory and observation, formulate 3 to 5 diverse search queries. Never more than 5: choose the ones that matter most.
 
 ### Working Memory
 {working_memory}
@@ -20,3 +20,6 @@ The queries should:
 - Be concise phrases that match relevant memories
 
 {format_instructions}
+
+Reply with one JSON object whose only key is `queries`, holding 3 to 5 plain strings, not a bare list:
+{{"queries": ["first phrase", "second phrase", "third phrase"]}}

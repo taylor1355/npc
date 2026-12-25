@@ -25,12 +25,12 @@ class PlaceQuery(BaseModel):
 
 
 class PlaceQueryRequest(BaseModel):
-    """Discriminated place arm of the domain-query request contract.
-
-    The kind is closed and the payload is validated by the place handler model.
-    New domain kinds add an explicit model arm; unknown kinds remain validation
-    errors rather than silently becoming place requests.
-    """
+    # Discriminated place arm of the domain-query request contract. A comment, not a
+    # docstring, which pydantic would put in the schema the model reads.
+    #
+    # The kind is closed and the payload is validated by the place handler model.
+    # New domain kinds add an explicit model arm; unknown kinds remain validation
+    # errors rather than silently becoming place requests.
 
     model_config = ConfigDict(extra="forbid")
 
