@@ -1,5 +1,6 @@
 """Memory retrieval node implementation"""
 
+from collections.abc import Sequence
 from typing import Protocol
 
 from mind.constants import DEFAULT_MEMORIES_PER_QUERY
@@ -9,15 +10,32 @@ from ...memory import Memory
 from ...memory.retrieval import RetrievalWeights
 from ...memory.vector_db_memory import VectorDBQuery
 from ...state import PipelineState
+from ...working_memory import FormedMemory
 from ..base import Node, entity_tag
 
 logger = get_logger()
 
 
+def _collect_same_day_memories(state: PipelineState) -> list[FormedMemory]:
+    """Collect unconsolidated same-day memories from state, preserving order."""
+    collected: list[FormedMemory] = []
+    seen_ids: set[str] = set()
+    for memory in (*state.same_day_memories, *state.daily_memories):
+        mem_id = memory.same_day_id
+        if mem_id not in seen_ids:
+            seen_ids.add(mem_id)
+            collected.append(memory)
+    return collected
+
+
 class MemoryStoreProtocol(Protocol):
     """Protocol for memory storage backends"""
 
-    async def search(self, query: VectorDBQuery) -> list[Memory]:
+    async def search(
+        self,
+        query: VectorDBQuery,
+        daily_memories: Sequence[FormedMemory] | None = None,
+    ) -> list[Memory]:
         """Search for memories"""
         ...
 
@@ -41,6 +59,7 @@ class MemoryRetrievalNode(Node):
 
     async def process(self, state: PipelineState) -> PipelineState:
         """Retrieve memories using the queries in state"""
+        same_day = _collect_same_day_memories(state)
 
         # Retrieve memories for each query
         all_memories = []
@@ -57,11 +76,15 @@ class MemoryRetrievalNode(Node):
                     state.observation.status.position if state.observation.status else None
                 ),
             )
-            results = await self.memory_store.search(query)
+            if same_day:
+                results = await self.memory_store.search(query, daily_memories=same_day)
+            else:
+                results = await self.memory_store.search(query)
             all_memories.extend(results)
 
-        # Deduplicate by memory ID, keeping first occurrence
-        seen_ids = set()
+        # Deduplicate by memory ID, keeping first occurrence (distinct persisted
+        # memories may share identical wording across different places/times).
+        seen_ids: set[str] = set()
         deduplicated_memories = []
         for memory in all_memories:
             if memory.id not in seen_ids:

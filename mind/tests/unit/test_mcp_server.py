@@ -1307,7 +1307,12 @@ class TestRecordedConfigFidelity:
             )
             await server.mcp.call_tool("cleanup_mind", {"mind_id": "mind_em"})
 
-            # Only the reattach-time construction is under test.
+            # Only the reattach-time construction is under test; clear the shared
+            # embedding pool so relink exercises cold encoder lookup for the
+            # recorded model rather than reusing the warm pooled replica.
+            from mind.cognitive_architecture.memory.vector_db_memory import DEFAULT_EMBEDDING_POOL
+
+            DEFAULT_EMBEDDING_POOL.clear()
             encoder_ctor.reset_mock()
             relink = parse_response(
                 await server.mcp.call_tool(
@@ -1316,6 +1321,7 @@ class TestRecordedConfigFidelity:
             )
 
         assert relink["status"] == "relinked"
+        assert server.minds["mind_em"].memory_store.embedding_model == custom_model
         encoder_ctor.assert_called_once_with(custom_model)
 
     @pytest.mark.asyncio

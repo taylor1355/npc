@@ -1,10 +1,15 @@
 """Simple memory store using ChromaDB for vector storage"""
 
 import os
+import threading
 import time
-from typing import TYPE_CHECKING
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from typing import Any
 
 import chromadb
+import numpy as np
 from chromadb.errors import NotFoundError
 from pydantic import BaseModel, ConfigDict
 from sentence_transformers import SentenceTransformer
@@ -17,6 +22,7 @@ from mind.constants import (
 from mind.logging_config import get_logger
 
 from ..id_generator import IdGenerator
+from ..working_memory import FormedMemory
 from .models import ImportanceScore, Memory, VectorDBMetadata
 from .retrieval import (
     RetrievalContext,
@@ -29,10 +35,265 @@ from .retrieval import (
     should_reinforce,
 )
 
-if TYPE_CHECKING:
-    import numpy as np
-
 logger = get_logger()
+
+# Environment variable controlling the maximum number of encoder replicas per
+# (model_name, device) bucket in EmbeddingModelPool. Defaults to 1 so all minds
+# in a server process share a single loaded encoder (~1.7 GB) instead of loading
+# one copy per mind (~15.8 GB for 9 villagers).
+EMBEDDING_POOL_MAX_REPLICAS_ENV = "NPC_EMBEDDING_POOL_MAX_REPLICAS"
+EMBEDDING_POOL_SCALE_WAIT_ENV = "NPC_EMBEDDING_POOL_SCALE_WAIT_SECONDS"
+DEFAULT_EMBEDDING_POOL_MAX_REPLICAS = 1
+DEFAULT_EMBEDDING_POOL_SCALE_WAIT_SECONDS = 0.05
+
+
+@dataclass
+class _EncoderReplica:
+    """One loaded encoder instance and its exclusive encode lock."""
+
+    encoder: Any
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    busy: bool = False
+
+
+@dataclass
+class _ModelBucket:
+    """Pool state for a single (model_name, device) key."""
+
+    factory_identity: Any
+    condition: threading.Condition = field(default_factory=threading.Condition)
+    replicas: list[_EncoderReplica] = field(default_factory=list)
+    pending_spawns: int = 0
+    next_index: int = 0
+
+
+def _parse_positive_int_env(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        parsed = int(raw)
+    except ValueError:
+        logger.warning(f"Invalid {name}={raw!r}; falling back to {default}")
+        return default
+    return max(1, parsed)
+
+
+def _parse_non_negative_float_env(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        parsed = float(raw)
+    except ValueError:
+        logger.warning(f"Invalid {name}={raw!r}; falling back to {default}")
+        return default
+    return max(0.0, parsed)
+
+
+class EmbeddingModelPool:
+    """Thread-safe, demand-scaled pool of SentenceTransformer encoders.
+
+    Keyed by ``(model_name, device)``. Defaults to a single shared replica per
+    model (``NPC_EMBEDDING_POOL_MAX_REPLICAS=1``) with per-replica locking
+    around ``.encode()`` calls. When ``max_replicas > 1`` and all loaded
+    replicas stay busy beyond ``scale_wait_threshold_s``, a new replica is
+    spawned on demand up to ``max_replicas``.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_replicas: int | None = None,
+        scale_wait_threshold_s: float | None = None,
+        factory: Callable[[str, str | None], Any] | None = None,
+    ) -> None:
+        if max_replicas is not None and max_replicas < 1:
+            raise ValueError(f"max_replicas must be >= 1 (got {max_replicas})")
+        if scale_wait_threshold_s is not None and scale_wait_threshold_s < 0.0:
+            raise ValueError(
+                f"scale_wait_threshold_s must be >= 0.0 (got {scale_wait_threshold_s})"
+            )
+        self._max_replicas = max_replicas
+        self._scale_wait_threshold_s = scale_wait_threshold_s
+        self._factory = factory
+        self._lock = threading.Lock()
+        self._buckets: dict[tuple[str, str | None], _ModelBucket] = {}
+
+    def _effective_max_replicas(self) -> int:
+        if self._max_replicas is not None:
+            return self._max_replicas
+        return _parse_positive_int_env(
+            EMBEDDING_POOL_MAX_REPLICAS_ENV, DEFAULT_EMBEDDING_POOL_MAX_REPLICAS
+        )
+
+    def _effective_scale_wait_s(self) -> float:
+        if self._scale_wait_threshold_s is not None:
+            return self._scale_wait_threshold_s
+        return _parse_non_negative_float_env(
+            EMBEDDING_POOL_SCALE_WAIT_ENV, DEFAULT_EMBEDDING_POOL_SCALE_WAIT_SECONDS
+        )
+
+    def _build_encoder(self, model_name: str, device: str | None) -> Any:
+        if self._factory is not None:
+            return self._factory(model_name, device)
+        if device is None:
+            return SentenceTransformer(model_name)
+        return SentenceTransformer(model_name, device=device)
+
+    def _get_or_create_bucket(self, model_name: str, device: str | None) -> _ModelBucket:
+        key = (model_name, device)
+        factory_id = self._factory if self._factory is not None else SentenceTransformer
+        with self._lock:
+            bucket = self._buckets.get(key)
+            if bucket is None or (
+                self._factory is None and bucket.factory_identity is not factory_id
+            ):
+                bucket = _ModelBucket(factory_identity=factory_id)
+                self._buckets[key] = bucket
+            return bucket
+
+    def _spawn_replica(
+        self, bucket: _ModelBucket, model_name: str, device: str | None, *, claim: bool
+    ) -> _EncoderReplica:
+        """Build one encoder outside the bucket lock and register it."""
+        try:
+            encoder = self._build_encoder(model_name, device)
+        except BaseException:
+            with bucket.condition:
+                bucket.pending_spawns -= 1
+                bucket.condition.notify_all()
+            raise
+
+        replica = _EncoderReplica(encoder=encoder, busy=claim)
+        with bucket.condition:
+            bucket.replicas.append(replica)
+            bucket.pending_spawns -= 1
+            bucket.condition.notify_all()
+        return replica
+
+    def get_encoder(self, model_name: str, device: str | None = None) -> Any:
+        """Ensure at least one replica is loaded for ``(model_name, device)`` and return it.
+
+        Load/inspection handle only (e.g. ``get_embedding_dimension()`` or identity
+        checks): callers must NOT invoke ``.encode()`` directly on the returned
+        object, which would bypass the per-replica lock. Use :meth:`encode` or
+        :meth:`checkout` for all encoding.
+        """
+        bucket = self._get_or_create_bucket(model_name, device)
+        should_spawn = False
+        with bucket.condition:
+            while not bucket.replicas:
+                if bucket.pending_spawns == 0:
+                    bucket.pending_spawns += 1
+                    should_spawn = True
+                    break
+                bucket.condition.wait()
+            if not should_spawn:
+                return bucket.replicas[0].encoder
+
+        replica = self._spawn_replica(bucket, model_name, device, claim=False)
+        return replica.encoder
+
+    @contextmanager
+    def checkout(self, model_name: str, device: str | None = None) -> Iterator[Any]:
+        """Acquire exclusive access to a pooled encoder replica."""
+        bucket = self._get_or_create_bucket(model_name, device)
+        replica: _EncoderReplica | None = None
+        should_spawn = False
+        wait_start: float | None = None
+
+        with bucket.condition:
+            while True:
+                count = len(bucket.replicas)
+                for offset in range(count):
+                    idx = (bucket.next_index + offset) % count
+                    candidate = bucket.replicas[idx]
+                    if not candidate.busy:
+                        candidate.busy = True
+                        bucket.next_index = (idx + 1) % count
+                        replica = candidate
+                        break
+                if replica is not None:
+                    break
+
+                max_replicas = self._effective_max_replicas()
+                total_planned = count + bucket.pending_spawns
+                if count == 0 and bucket.pending_spawns == 0:
+                    bucket.pending_spawns += 1
+                    should_spawn = True
+                    break
+
+                if total_planned < max_replicas:
+                    threshold = self._effective_scale_wait_s()
+                    if wait_start is None:
+                        wait_start = time.monotonic()
+                    remaining = threshold - (time.monotonic() - wait_start)
+                    if remaining > 0.0:
+                        bucket.condition.wait(timeout=remaining)
+                        continue
+                    bucket.pending_spawns += 1
+                    should_spawn = True
+                    break
+
+                bucket.condition.wait()
+
+        if should_spawn:
+            replica = self._spawn_replica(bucket, model_name, device, claim=True)
+
+        assert replica is not None
+        with replica.lock:
+            try:
+                yield replica.encoder
+            finally:
+                with bucket.condition:
+                    replica.busy = False
+                    bucket.condition.notify_all()
+
+    def encode(
+        self,
+        model_name: str,
+        texts: str | list[str],
+        *,
+        device: str | None = None,
+        prompt: str | None = None,
+        show_progress_bar: bool = False,
+    ) -> np.ndarray:
+        """Encode text(s) using a locked pooled replica."""
+        with self.checkout(model_name, device=device) as encoder:
+            if prompt is None:
+                return encoder.encode(texts, show_progress_bar=show_progress_bar)
+            return encoder.encode(texts, prompt=prompt, show_progress_bar=show_progress_bar)
+
+    def replica_count(self, model_name: str, device: str | None = None) -> int:
+        """Number of currently loaded replicas for ``(model_name, device)``."""
+        with self._lock:
+            bucket = self._buckets.get((model_name, device))
+        if bucket is None:
+            return 0
+        with bucket.condition:
+            return len(bucket.replicas)
+
+    def clear(self) -> None:
+        """Drop all cached encoder buckets (primarily for test isolation)."""
+        with self._lock:
+            self._buckets.clear()
+
+
+# Process-wide default encoder pool shared across all VectorDBMemory instances.
+DEFAULT_EMBEDDING_POOL = EmbeddingModelPool()
+
+
+def _cosine_distance(a: np.ndarray, b: np.ndarray) -> float:
+    """Cosine distance ``1 - cos_sim`` in ``[0, 2]``, matching ChromaDB's cosine space."""
+    norm_a = float(np.linalg.norm(a))
+    norm_b = float(np.linalg.norm(b))
+    if norm_a == 0.0 or norm_b == 0.0:
+        return 1.0
+    cos_sim = float(np.dot(a, b) / (norm_a * norm_b))
+    cos_sim = max(-1.0, min(1.0, cos_sim))
+    return 1.0 - cos_sim
+
 
 # Collection-metadata key recording which embedding model wrote a collection's vectors.
 # ChromaDB fixes a collection's vector width at its first write and cannot change a
@@ -168,6 +429,9 @@ class VectorDBMemory:
         embedding_model: str = DEFAULT_EMBEDDING_MODEL,
         storage_path: str | None = None,
         recency_reinforcement_alpha: float = DEFAULT_RECENCY_REINFORCEMENT_ALPHA,
+        *,
+        device: str | None = None,
+        embedding_pool: EmbeddingModelPool | None = None,
     ):
         """Initialize vector database memory component
 
@@ -180,6 +444,8 @@ class VectorDBMemory:
                 Park's decay-from-last-retrieval exactly; 0.0 reproduces
                 decay-from-creation exactly. See
                 DEFAULT_RECENCY_REINFORCEMENT_ALPHA.
+            device: Optional torch device passed to the shared EmbeddingModelPool.
+            embedding_pool: Optional pool override (defaults to DEFAULT_EMBEDDING_POOL).
         """
         if not 0.0 <= recency_reinforcement_alpha <= 1.0:
             raise ValueError(
@@ -189,9 +455,13 @@ class VectorDBMemory:
             )
         self.recency_reinforcement_alpha = recency_reinforcement_alpha
 
-        # Initialize embedding model
+        # Initialize shared embedding model from pool. `self.encoder` is kept for
+        # inspection (e.g. embedding dimension) and test identity checks only;
+        # all encoding MUST go through `self._encode(...)` so the pool lock is held.
         self.embedding_model = embedding_model
-        self.encoder = SentenceTransformer(embedding_model)
+        self.device = device
+        self._embedding_pool = embedding_pool or DEFAULT_EMBEDDING_POOL
+        self.encoder = self._embedding_pool.get_encoder(embedding_model, device=device)
         self._prompt = EMBEDDING_MODEL_PROMPTS.get(embedding_model)
 
         # Initialize ChromaDB with telemetry disabled
@@ -209,18 +479,23 @@ class VectorDBMemory:
         """Metadata a collection is created with: cosine space plus the writing model."""
         return {"hnsw:space": "cosine", EMBEDDING_MODEL_KEY: self.embedding_model}
 
-    def _encode(self, texts: str | list[str]) -> "np.ndarray":
+    def _encode(self, texts: str | list[str]) -> np.ndarray:
         """Embed one text or a list of them, applying the model's task prefix if it has one.
 
         Every embedding this store writes or queries goes through here, so a stored
-        vector and a query vector can never disagree about the prefix.
+        vector and a query vector can never disagree about the prefix, and concurrent
+        calls serialize safely through the shared EmbeddingModelPool.
         """
-        if self._prompt is None:
-            return self.encoder.encode(texts, show_progress_bar=False)
-        return self.encoder.encode(texts, prompt=self._prompt, show_progress_bar=False)
+        return self._embedding_pool.encode(
+            self.embedding_model,
+            texts,
+            device=self.device,
+            prompt=self._prompt,
+            show_progress_bar=False,
+        )
 
     def _open_collection(self, collection_name: str):
-        """Open the named collection, guaranteeing its vectors came from self.encoder.
+        """Open the named collection, guaranteeing its vectors came from self.embedding_model.
 
         A collection is only usable if the model that wrote its vectors is the one that
         will embed the queries. Two ways to violate that fail very differently, and
@@ -233,7 +508,7 @@ class VectorDBMemory:
         So the check is on the model's identity, not on the width: each collection is
         created carrying EMBEDDING_MODEL_KEY, and a non-empty collection whose stamp is
         absent (every collection written before the stamp existed) or names another
-        model is rebuilt from its stored documents under self.encoder. It is never
+        model is rebuilt from its stored documents via self._encode(). It is never
         queried as is and never has new vectors appended beside the old ones.
 
         A rebuild is invisible to the caller apart from the time it takes: ids,
@@ -278,7 +553,7 @@ class VectorDBMemory:
         return self._reembed_collection(collection, written_by)
 
     def _reembed_collection(self, collection, written_by: str | None):
-        """Rebuild `collection` under self.encoder and return the replacement.
+        """Rebuild `collection` via self._encode() and return the replacement.
 
         Built beside the original and swapped in only once it holds every row, so a
         failure at any point before the swap leaves the original untouched and a failure
@@ -440,6 +715,7 @@ class VectorDBMemory:
         zone_id: str | None = None,
         tags: list[str] | None = None,
         subject_ids: list[str] | None = None,
+        memory_id: str | None = None,
     ) -> Memory:
         """Add a memory to the store
 
@@ -462,12 +738,14 @@ class VectorDBMemory:
             tags: Categorical tags for filtering
             subject_ids: Entities this memory is about. Reserved for NPC-401 /
                 NPC-411; no production caller sets it yet.
+            memory_id: Optional stable identifier to preserve across
+                same-day retrieval and consolidation (defaults to a fresh ID).
         """
         tag_list = tags or []
         subject_id_list = subject_ids or []
 
-        # Generate memory ID
-        memory_id = IdGenerator.generate_memory_id()
+        # Generate memory ID unless the caller supplied a stable one (e.g. consolidation)
+        memory_id = memory_id or IdGenerator.generate_memory_id()
 
         # Create memory object
         memory = Memory(
@@ -525,52 +803,100 @@ class VectorDBMemory:
 
         return memory
 
-    async def search(self, query: VectorDBQuery) -> list[Memory]:
-        """Search for memories using semantic similarity"""
+    async def search(
+        self,
+        query: VectorDBQuery,
+        daily_memories: Sequence[FormedMemory] | None = None,
+    ) -> list[Memory]:
+        """Search consolidated memories and optional unconsolidated same-day memories."""
+        collection_count = self.collection.count()
+        # Same-day FormedMemory items carry no tags, so a tag-filtered query only
+        # matches tagged rows in ChromaDB.
+        unconsolidated = list(daily_memories) if daily_memories and not query.tags else []
+
+        if collection_count == 0 and not unconsolidated:
+            return []
 
         # Generate query embedding
-        query_embedding = self._encode(query.query).tolist()
+        query_vec = np.asarray(self._encode(query.query), dtype=np.float32)
+        query_embedding = query_vec.tolist()
 
-        # Search in ChromaDB
-        collection_count = self.collection.count()
-        if collection_count == 0:
-            return []
+        candidates: list[ScoredCandidate] = []
+        persisted_ids: set[str] = set()
 
-        # Build tag filter using ChromaDB's native $contains operator
-        where_clause = None
-        if query.tags:
-            if len(query.tags) == 1:
-                where_clause = {"tags": {"$contains": query.tags[0]}}
-            else:
-                where_clause = {"$or": [{"tags": {"$contains": t}} for t in query.tags]}
+        if collection_count > 0:
+            # Build tag filter using ChromaDB's native $contains operator
+            where_clause = None
+            if query.tags:
+                if len(query.tags) == 1:
+                    where_clause = {"tags": {"$contains": query.tags[0]}}
+                else:
+                    where_clause = {"$or": [{"tags": {"$contains": t}} for t in query.tags]}
 
-        # Over-fetch by cosine, then score the pool. Fetching exactly top_k would
-        # make the weighted score a reranker over the cosine top-k - see
-        # retrieval.candidate_pool_size for why that is not a retrieval formula.
-        raw_results = self.collection.query(
-            query_embeddings=[query_embedding],
-            n_results=candidate_pool_size(query.top_k, collection_count),
-            where=where_clause,
-            include=["documents", "metadatas", "distances"],
-        )
-
-        # Parse into typed model
-        results = ChromaQueryResult(**raw_results)
-
-        if not results.first_query_ids:
-            return []
-
-        candidates = [
-            ScoredCandidate(
-                memory_id=memory_id,
-                content=content,
-                # None means the row was stored with no metadata at all; that is
-                # an all-unset record, not a parse failure.
-                metadata=VectorDBMetadata.model_validate(metadata_dict or {}),
-                distance=distance,
+            # Over-fetch by cosine, then score the pool. Fetching exactly top_k would
+            # make the weighted score a reranker over the cosine top-k - see
+            # retrieval.candidate_pool_size for why that is not a retrieval formula.
+            raw_results = self.collection.query(
+                query_embeddings=[query_embedding],
+                n_results=candidate_pool_size(query.top_k, collection_count),
+                where=where_clause,
+                include=["documents", "metadatas", "distances"],
             )
-            for memory_id, content, metadata_dict, distance in results.iter_first_query()
-        ]
+
+            # Parse into typed model
+            results = ChromaQueryResult(**raw_results)
+
+            for memory_id, content, metadata_dict, distance in results.iter_first_query():
+                persisted_ids.add(memory_id)
+                candidates.append(
+                    ScoredCandidate(
+                        memory_id=memory_id,
+                        content=content,
+                        # None means the row was stored with no metadata at all; that is
+                        # an all-unset record, not a parse failure.
+                        metadata=VectorDBMetadata.model_validate(metadata_dict or {}),
+                        distance=distance,
+                    )
+                )
+
+        if unconsolidated:
+            seen_daily_ids: set[str] = set()
+            for daily in unconsolidated:
+                # Deduplicate by stable memory ID (carried through consolidation)
+                # rather than content so a new same-day memory that shares wording
+                # with an older persisted memory from another time/place is not hidden.
+                daily_id = daily.same_day_id
+                if daily_id in persisted_ids or daily_id in seen_daily_ids:
+                    continue
+                seen_daily_ids.add(daily_id)
+
+                cached = daily.cached_embedding(self.embedding_model)
+                if cached is None:
+                    daily_vec = np.asarray(self._encode(daily.content), dtype=np.float32)
+                    daily.set_embedding(self.embedding_model, daily_vec.tolist())
+                else:
+                    daily_vec = np.asarray(cached, dtype=np.float32)
+
+                daily_meta = VectorDBMetadata(
+                    importance=daily.importance,
+                    timestamp=daily.formed_at_time,
+                    location_x=daily.formed_at_position[0] if daily.formed_at_position else None,
+                    location_y=daily.formed_at_position[1] if daily.formed_at_position else None,
+                    zone_id=daily.formed_in_zone_id,
+                    effective_time=daily.formed_at_time,
+                    last_accessed=daily.formed_at_time,
+                )
+                candidates.append(
+                    ScoredCandidate(
+                        memory_id=daily.same_day_id,
+                        content=daily.content,
+                        metadata=daily_meta,
+                        distance=_cosine_distance(query_vec, daily_vec),
+                    )
+                )
+
+        if not candidates:
+            return []
 
         # All scoring arithmetic lives in retrieval.py, which imports no storage
         # backend - that is what makes the formula testable as a pure function.
@@ -589,7 +915,8 @@ class VectorDBMemory:
         )
 
         self._reinforce_retrieved(
-            [candidate for _, candidate in ranked], query.current_simulation_time
+            [candidate for _, candidate in ranked if candidate.memory_id in persisted_ids],
+            query.current_simulation_time,
         )
 
         return [

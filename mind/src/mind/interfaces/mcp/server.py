@@ -504,17 +504,18 @@ class MCPServer:
                 mind.update_conversations(conversation_obs)
                 mind.update_events(mind_events, obs.current_simulation_time)
 
-                # Remember when "now" was, so consolidation - which runs outside
-                # the decision cycle and carries no observation - can stamp the
-                # memories it writes with a real game time.
-                mind.last_simulation_time = obs.current_simulation_time
-
                 # Built on the Mind rather than inline, so an out-of-process
                 # caller (the decision-cycle measurement harness) runs on the
                 # same construction this tool does instead of a hand-copy that
-                # drifts. The three mutations above stay here: they ADVANCE the
-                # mind, which build_pipeline_state deliberately does not.
+                # drifts. Built BEFORE recording the new deliberation snapshot so
+                # format_wakeup_delta_digest can compare against the previous
+                # deliberation's timestamp and location (CE04).
                 state = mind.build_pipeline_state(obs)
+
+                # Remember when "now" was (and where the NPC stood), so consolidation
+                # can stamp written memories with real game time and the next wake-up
+                # can compute the elapsed deliberation delta.
+                mind.record_deliberation_snapshot(obs)
 
                 # Run cognitive pipeline
                 logger.debug(f"[{request_id}] Running cognitive pipeline for {mind_id}")

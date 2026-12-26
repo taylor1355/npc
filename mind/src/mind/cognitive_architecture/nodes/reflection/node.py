@@ -165,6 +165,10 @@ class ReflectionNode(LLMNode):
         terseness = format_terseness_instruction(state.wits) if state.conversation_histories else ""
         terseness_text = f"\n\n{terseness}" if terseness else ""
 
+        working_memory_text = str(state.working_memory)
+        if state.wakeup_delta_digest:
+            working_memory_text = f"{state.wakeup_delta_digest}\n{working_memory_text}"
+
         output = cast(
             ReflectionOutput,
             await self.call_llm(
@@ -173,7 +177,7 @@ class ReflectionNode(LLMNode):
                 # cycle (the old cognitive_update path lost action, memory write,
                 # and telemetry together -- NPC-1195).
                 on_exhausted=lambda raw, error: self._salvage(state, raw, error),
-                working_memory=str(state.working_memory),
+                working_memory=working_memory_text,
                 personality_traits=personality_text,
                 personality_dimensions=dims_text,
                 # Ground the "am I interacting?" belief in the fresh observation so
@@ -212,7 +216,12 @@ class ReflectionNode(LLMNode):
         # PipelineState.observation is a required field; only `status` inside it
         # is optional, and FormedMemory.stamp is what handles that.
         state.daily_memories.extend(
-            FormedMemory.stamp(memory, state.observation.status) for memory in output.new_memories
+            FormedMemory.stamp(
+                memory,
+                state.observation.status,
+                formed_at_time=state.observation.current_simulation_time,
+            )
+            for memory in output.new_memories
         )
 
         state.chosen_action = output.chosen_action
