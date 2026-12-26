@@ -31,6 +31,35 @@ logger = get_logger()
 EVENT_RETENTION_TIME_MINUTES = 60  # Keep events newer than this many game minutes
 EVENT_BUFFER_MAX_SIZE = 15  # Maximum number of events to retain
 
+# High-salience events surfaced in the [Since Last Deliberation] wake-up digest.
+HIGH_SALIENCE_EVENT_TYPES = frozenset(
+    {
+        MindEventType.INTERACTION_BID_RECEIVED,
+        MindEventType.INTERACTION_BID_REJECTED,
+        MindEventType.INTERACTION_BID_CANCELED,
+        MindEventType.INTERACTION_STARTED,
+        MindEventType.INTERACTION_FINISHED,
+        MindEventType.INTERACTION_CANCELED,
+        MindEventType.MOVEMENT_COMPLETED,
+        MindEventType.DEED_PERCEIVED,
+        MindEventType.ERROR,
+    }
+)
+WAKEUP_DIGEST_MAX_EVENTS = 5
+
+
+def _format_location_label(
+    zone: str | None,
+    position: tuple[int, int] | None,
+) -> str | None:
+    if zone and position is not None:
+        return f"{zone} {position}"
+    if zone:
+        return zone
+    if position is not None:
+        return str(position)
+    return None
+
 
 @dataclass
 class Mind:
@@ -85,6 +114,12 @@ class Mind:
     # can be consolidated before it has ever decided, and that is genuinely
     # "unknown", not "time zero".
     last_simulation_time: int | None = None
+
+    # Last observed location/zone from the previous deliberation, used to build
+    # the [Since Last Deliberation] wake-up delta header when time elapses.
+    last_position: tuple[int, int] | None = None
+    last_zone_id: str | None = None
+    last_zone_name: str | None = None
 
     # Consolidation tokens spent so far, as (game day, tokens): a mind that naps twice a
     # day shares one daily ceiling between them.
@@ -358,12 +393,72 @@ class Mind:
         cutoff_time = current_time - EVENT_RETENTION_TIME_MINUTES
         retained = [e for e in self.event_buffer if e.timestamp > cutoff_time]
 
+        # Retain up to EVENT_BUFFER_MAX_SIZE most recent events in chronological
+        # order (oldest -> newest), matching the <15 case instead of inverting
+        # order when the buffer overflows (NPC-1427).
+        retained = sorted(retained, key=lambda e: e.timestamp)
         if len(retained) > EVENT_BUFFER_MAX_SIZE:
-            retained = sorted(retained, key=lambda e: e.timestamp, reverse=True)[
-                :EVENT_BUFFER_MAX_SIZE
-            ]
+            retained = retained[-EVENT_BUFFER_MAX_SIZE:]
 
         self.event_buffer = retained
+
+    def record_deliberation_snapshot(self, obs: Observation) -> None:
+        """Record this deliberation's clock and location for the next wake-up delta."""
+        self.last_simulation_time = obs.current_simulation_time
+        if obs.status is not None:
+            self.last_position = obs.status.position
+            self.last_zone_id = obs.status.current_zone_id
+            self.last_zone_name = obs.status.current_zone_name
+
+    def format_wakeup_delta_digest(self, obs: Observation) -> str:
+        """Build a concise [Since Last Deliberation] header when time elapsed."""
+        if self.last_simulation_time is None:
+            return ""
+        elapsed = obs.current_simulation_time - self.last_simulation_time
+        if elapsed <= 0:
+            return ""
+
+        unit = "game-minute" if elapsed == 1 else "game-minutes"
+        lines = [
+            "[Since Last Deliberation]",
+            f"Elapsed: {elapsed} {unit} (t={self.last_simulation_time} -> t={obs.current_simulation_time})",
+        ]
+
+        prev_loc = _format_location_label(
+            self.last_zone_name or self.last_zone_id, self.last_position
+        )
+        curr_status = obs.status
+        curr_loc = (
+            _format_location_label(
+                curr_status.current_zone_name or curr_status.current_zone_id,
+                curr_status.position,
+            )
+            if curr_status is not None
+            else None
+        )
+        if prev_loc and curr_loc:
+            if prev_loc != curr_loc:
+                lines.append(f"Location: {prev_loc} -> {curr_loc}")
+            else:
+                lines.append(f"Location: unchanged ({curr_loc})")
+        elif curr_loc:
+            lines.append(f"Location: {curr_loc}")
+
+        salient = [
+            event
+            for event in self.event_buffer
+            if event.timestamp > self.last_simulation_time
+            and event.event_type in HIGH_SALIENCE_EVENT_TYPES
+        ]
+        if salient:
+            shown = salient[-WAKEUP_DIGEST_MAX_EVENTS:]
+            omitted = len(salient) - len(shown)
+            summary = "; ".join(str(event) for event in shown)
+            if omitted > 0:
+                summary = f"(+{omitted} earlier) {summary}"
+            lines.append(f"Notable events: {summary}")
+
+        return "\n".join(lines)
 
     def build_pipeline_state(self, obs: Observation) -> PipelineState:
         """The state one decision cycle runs on.
@@ -411,7 +506,9 @@ class Mind:
             },
             wits=self.latest_wits,
             recent_events=self.event_buffer,
+            wakeup_delta_digest=self.format_wakeup_delta_digest(obs),
             pending_incoming_bids=self.pending_incoming_bids,
+            same_day_memories=list(self.daily_memories),
         )
         for interaction_id in self._finished_conversation_ids:
             self.conversation_partners.pop(interaction_id, None)

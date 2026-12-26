@@ -121,8 +121,19 @@ class PipelineState(BaseModel):
     # Events are distinct from observations - they're temporal occurrences that accumulate
     recent_events: list[MindEvent] = Field(default_factory=list)
 
+    # Concise [Since Last Deliberation] delta header built by Mind when elapsed
+    # simulation time passed since the previous deliberation (CE04). Empty when
+    # no gap occurred or on the first deliberation.
+    wakeup_delta_digest: str = ""
+
     # Pending incoming interaction bids (managed by Mind, passed for action generation)
     pending_incoming_bids: dict[str, MindEvent] = Field(default_factory=dict)
+
+    # Unconsolidated same-day memories accumulated by earlier cycles today (CE04).
+    # Passed as a read-only input snapshot so MemoryRetrievalNode can search them
+    # alongside ChromaDB without duplicating them into Mind.daily_memories when
+    # decide_action extends the buffer with this cycle's newly formed memories.
+    same_day_memories: list[FormedMemory] = Field(default_factory=list)
 
     # Daily memory buffer (cleared during sleep/consolidation).
     #

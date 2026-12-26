@@ -58,10 +58,9 @@ def format_recent_events(events: list[MindEvent]) -> str:
 
     The timestamp prefix is kept because ``pformat`` carried it and position
     alone cannot replace it: the buffer spans ``EVENT_RETENTION_TIME_MINUTES``
-    of game time, and ``interfaces/mcp/mind.py`` assigns its truncated slice
-    from a ``reverse=True`` sort without re-sorting — so a full buffer arrives
-    newest-first while a partial one arrives oldest-first. Until that is fixed,
-    the timestamps are what make the ordering legible.
+    of game time, and ``interfaces/mcp/mind.py`` retains events in ascending
+    chronological order (oldest -> newest) both below and above
+    ``EVENT_BUFFER_MAX_SIZE`` (NPC-1427).
 
     Returns a sentinel string when the buffer is empty. Mandatory, not
     defensive, for the same reason as ``format_substrate_goal``: LangChain

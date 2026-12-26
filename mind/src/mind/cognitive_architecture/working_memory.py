@@ -10,7 +10,9 @@ is deliberate and is explained on the class: NewMemory is the LLM's output
 schema, so anything added there is something the model is asked to produce.
 """
 
-from pydantic import BaseModel, Field
+from uuid import uuid4
+
+from pydantic import BaseModel, Field, PrivateAttr
 
 from mind.cognitive_architecture.observations.models import StatusObservation
 
@@ -49,8 +51,61 @@ class FormedMemory(NewMemory):
     formed_at_position: tuple[int, int] | None = None
     formed_in_zone_id: str | None = None
 
+    # Runtime-only metadata for same-day hybrid retrieval (CE04). Kept as PrivateAttr
+    # so the LLM-facing schema, model_dump(), and value equality stay focused on the
+    # formation record itself.
+    _formed_at_time: int | None = PrivateAttr(default=None)
+    _embedding: list[float] | None = PrivateAttr(default=None)
+    _embedding_model: str | None = PrivateAttr(default=None)
+    _same_day_id: str | None = PrivateAttr(default=None)
+
+    def __eq__(self, other: object) -> bool:
+        """Compare on the formation record fields, ignoring private runtime caches."""
+        if type(self) is not type(other):
+            return NotImplemented
+        assert isinstance(other, FormedMemory)
+        return (
+            self.content == other.content
+            and self.importance == other.importance
+            and self.formed_at_position == other.formed_at_position
+            and self.formed_in_zone_id == other.formed_in_zone_id
+        )
+
+    @property
+    def formed_at_time(self) -> int | None:
+        """Elapsed game minutes when this memory was formed, or None if unstamped."""
+        return self._formed_at_time
+
+    @formed_at_time.setter
+    def formed_at_time(self, value: int | None) -> None:
+        self._formed_at_time = value
+
+    @property
+    def same_day_id(self) -> str:
+        """Stable ephemeral identifier used to deduplicate within-day retrieval hits."""
+        if self._same_day_id is None:
+            self._same_day_id = f"daily_{uuid4().hex[:12]}"
+        return self._same_day_id
+
+    def cached_embedding(self, model_name: str) -> list[float] | None:
+        """Return the cached vector if it was produced by ``model_name``."""
+        if self._embedding is not None and self._embedding_model == model_name:
+            return self._embedding
+        return None
+
+    def set_embedding(self, model_name: str, embedding: list[float]) -> None:
+        """Cache an embedding vector produced by ``model_name``."""
+        self._embedding_model = model_name
+        self._embedding = embedding
+
     @classmethod
-    def stamp(cls, memory: NewMemory, status: StatusObservation | None) -> "FormedMemory":
+    def stamp(
+        cls,
+        memory: NewMemory,
+        status: StatusObservation | None,
+        *,
+        formed_at_time: int | None = None,
+    ) -> "FormedMemory":
         """Attach the circumstances in ``status`` to ``memory``.
 
         Takes the status block rather than the whole ``Observation`` so this
@@ -58,12 +113,14 @@ class FormedMemory(NewMemory):
         imports nothing from here, and narrowing the argument keeps it that way
         as both models grow.
         """
-        return cls(
+        formed = cls(
             content=memory.content,
             importance=memory.importance,
             formed_at_position=status.position if status else None,
             formed_in_zone_id=status.current_zone_id if status else None,
         )
+        formed._formed_at_time = formed_at_time
+        return formed
 
 
 class WorkingMemory(BaseModel):
