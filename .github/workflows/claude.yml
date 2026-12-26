@@ -1,31 +1,28 @@
 name: Claude Code
 
-# ## Authentication (ports npc-simulation claude.yml)
+# ## Authentication (NPC-1967; parity with npc-simulation claude.yml)
 #
-# This workflow authenticates with the Claude Max subscription via
+# The PRIMARY credential is the Claude Max subscription via
 # `CLAUDE_CODE_OAUTH_TOKEN`, falling back to `ANTHROPIC_API_KEY` only when the
-# OAuth secret is absent. The two are NEVER both set to a non-empty value,
-# because Claude Code's credential precedence puts `ANTHROPIC_API_KEY` ABOVE
+# OAuth secret is absent (see "Secondary account first" below). The primary
+# OAuth token and the API key are NEVER both set to a non-empty value, because
+# Claude Code's credential precedence puts `ANTHROPIC_API_KEY` ABOVE
 # `CLAUDE_CODE_OAUTH_TOKEN` (https://code.claude.com/docs/en/authentication.md).
-# Setting both would silently keep every run on API billing while the workflow
-# looked migrated — the exact failure this selection logic exists to prevent.
-# The "Select Claude credential" step below prints which path was chosen, so the
-# billing question is answerable from the run log instead of by inference.
 #
-# ## Token lifetime — no CI-visible expiry warning
+# ## Secondary account first, primary as the fallback (NPC-1967)
 #
-# `claude setup-token` mints a token that lives ONE YEAR. Nothing in this
-# workflow, the action, or GitHub warns as that date approaches: the token
-# simply stops working and runs start failing to authenticate. Re-mint with:
+# Automated jobs default to the SECONDARY account
+# (`CLAUDE_CODE_OAUTH_TOKEN_SECONDARY`) and fall back to the PRIMARY only when
+# the secondary run never reached the model (`tools/claude_run_reached_model.py`).
+# A secondary run that did model work and then failed is never re-run.
+#
+# ## Token lifetime -- no CI-visible expiry warning
+#
+# `claude setup-token` mints a token that lives ONE YEAR. Re-mint with:
 #
 #     claude setup-token
 #
-# then update the repository secret `CLAUDE_CODE_OAUTH_TOKEN` under
-# Settings -> Secrets and variables -> Actions.
-#
-#     CLAUDE_CODE_OAUTH_TOKEN minted on: 2026-07-30   (expires ~2027-07-30; re-mint with
-#     'claude setup-token' before then -- there is no CI-visible expiry warning)
-#     Expires roughly one year after that date.
+#     CLAUDE_CODE_OAUTH_TOKEN minted on: 2026-07-30   (expires ~2027-07-30)
 
 on:
   issue_comment:
@@ -37,33 +34,12 @@ on:
   pull_request_review:
     types: [submitted]
 
-# Serialize mentions per issue/PR so two @claude requests on the same thread
-# don't race each other's comments.
-#
-# `cancel-in-progress: false` here, deliberately unlike claude-review.yml. That
-# workflow reviews a moving target, so an in-flight review of an older push is
-# worthless once a newer push lands. Here each mention is a DISTINCT request
-# from a human, and cancelling the first to serve the second would throw away
-# an answer nobody chose to abandon.
-#
-# Caveat: GitHub's pending queue holds exactly one run per group, so three rapid
-# mentions on one thread will drop the middle one — the third supersedes the
-# second while the first is still running.
-#
-# `github.event.issue.number` covers issue_comment and issues;
-# `github.event.pull_request.number` covers pull_request_review_comment and
-# pull_request_review. Exactly one is populated per event, so `||` selects it.
-# (Secrets are unavailable in `concurrency:`, but no secret is needed here.)
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.issue.number || github.event.pull_request.number }}
   cancel-in-progress: false
 
 jobs:
   claude:
-    # A human mention may sit anywhere in the text. A bot (the agent App, which
-    # allowed_bots below admits) must START with @claude, so an agent comment
-    # that merely quotes the string, e.g. a skill's "don't post @claude ...",
-    # does not start a run.
     if: |
       (github.event_name == 'issue_comment' && (
         (github.event.sender.type != 'Bot' && contains(github.event.comment.body, '@claude')) ||
@@ -90,58 +66,108 @@ jobs:
         with:
           fetch-depth: 1
 
-      # Decide the credential BEFORE the action runs, and say so out loud.
-      #
-      # Only presence booleans cross into the step: `secrets.X != ''` evaluates
-      # in the workflow expression context and yields the string "true"/"false",
-      # so no credential value ever reaches this step's shell, log, or env.
-      #
-      # Secrets are unavailable in job-level `if:` and in `concurrency:`, but
-      # they ARE available in step-level `env:`, which is why the selection
-      # lives here rather than further up.
       - name: Select Claude credential
         id: auth
         env:
           OAUTH_PRESENT: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' }}
           API_KEY_PRESENT: ${{ secrets.ANTHROPIC_API_KEY != '' }}
+          SECONDARY_PRESENT: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_SECONDARY != '' }}
         run: |
           set -euo pipefail
+          echo "secondary=$SECONDARY_PRESENT" >> "$GITHUB_OUTPUT"
           if [ "$OAUTH_PRESENT" = "true" ]; then
             echo "mode=oauth" >> "$GITHUB_OUTPUT"
-            echo "AUTH PATH: CLAUDE_CODE_OAUTH_TOKEN (Claude Max subscription)."
-            echo "  Usage bills against the subscription, not the metered API."
+            primary_desc="CLAUDE_CODE_OAUTH_TOKEN (Claude Max subscription)"
             if [ "$API_KEY_PRESENT" = "true" ]; then
-              echo "  NOTE: ANTHROPIC_API_KEY is also configured but is deliberately"
-              echo "        NOT passed to the action -- it outranks the OAuth token and"
-              echo "        would silently restore API billing."
+              echo "NOTE: ANTHROPIC_API_KEY is also configured but is deliberately"
+              echo "      NOT passed to the action -- it outranks the OAuth token and"
+              echo "      would silently restore API billing."
             fi
           elif [ "$API_KEY_PRESENT" = "true" ]; then
             echo "mode=api_key" >> "$GITHUB_OUTPUT"
-            echo "AUTH PATH: ANTHROPIC_API_KEY (metered API billing)."
-            echo "  CLAUDE_CODE_OAUTH_TOKEN is not set, so this run is API-billed."
-            echo "  To move billing onto the Max subscription, run 'claude setup-token'"
-            echo "  and store the result as the CLAUDE_CODE_OAUTH_TOKEN repo secret."
+            primary_desc="ANTHROPIC_API_KEY (metered API billing; CLAUDE_CODE_OAUTH_TOKEN is not set)"
           else
-            echo "::error::No Claude credential configured. Set either CLAUDE_CODE_OAUTH_TOKEN (preferred) or ANTHROPIC_API_KEY as a repository secret."
+            echo "mode=none" >> "$GITHUB_OUTPUT"
+            primary_desc="none (neither CLAUDE_CODE_OAUTH_TOKEN nor ANTHROPIC_API_KEY is set)"
+          fi
+          if [ "$SECONDARY_PRESENT" = "true" ]; then
+            echo "AUTH PATH: SECONDARY account first (CLAUDE_CODE_OAUTH_TOKEN_SECONDARY)."
+            echo "  Fallback: PRIMARY account, $primary_desc,"
+            echo "  used only if the secondary run never reaches the model."
+          elif [ "$OAUTH_PRESENT" = "true" ] || [ "$API_KEY_PRESENT" = "true" ]; then
+            echo "AUTH PATH: PRIMARY account only -- CLAUDE_CODE_OAUTH_TOKEN_SECONDARY is NOT set,"
+            echo "  so the secondary-first default cannot apply and there is no fallback."
+            echo "  Primary credential: $primary_desc."
+            echo "::warning::CLAUDE_CODE_OAUTH_TOKEN_SECONDARY is not set; this run uses the primary account."
+          else
+            echo "::error::No Claude credential configured. Set CLAUDE_CODE_OAUTH_TOKEN_SECONDARY (default), CLAUDE_CODE_OAUTH_TOKEN (fallback) or ANTHROPIC_API_KEY as a repository secret."
             exit 1
           fi
 
-      - name: Run Claude Code
-        id: claude
+      - name: Run Claude Code (secondary account, default)
+        id: claude_secondary
+        if: steps.auth.outputs.secondary == 'true'
+        continue-on-error: true
         uses: anthropics/claude-code-action@v1
         with:
-          additional_permissions: |
+          additional_permissions: &claude_permissions |
             actions: read
-          # Agents comment as this App . The action refuses any non-User
-          # actor not named here, so an agent's @claude would fail before the model
-          # runs. Named rather than '*', which would let any App drive the prompt.
-          allowed_bots: emergent-npcs-agent
-          # Exactly one of these is non-empty, by construction: the OAuth secret
-          # passes through as-is (empty when unset), and the API key is passed
-          # only when the selection step above chose it. See the precedence note
-          # at the top of this file for why "set both and let the action sort it
-          # out" is not an option.
+          allowed_bots: &claude_allowed_bots emergent-npcs-agent
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_SECONDARY }}
+          anthropic_api_key: ''
+          claude_args: &claude_args |
+            --allowedTools "mcp__github_inline_comment__create_inline_comment,Bash(gh pr comment:*),Bash(gh pr diff:*),Bash(gh pr view:*),mcp__github_ci__get_ci_status,mcp__github_ci__get_workflow_run_details,mcp__github_ci__download_job_log"
+
+      - name: Did the secondary run reach the model?
+        id: secondary_check
+        if: steps.claude_secondary.outcome == 'failure'
+        env:
+          EXECUTION_FILE: ${{ steps.claude_secondary.outputs.execution_file || format('{0}/claude-execution-output.json', runner.temp) }}
+        run: |
+          set -uo pipefail
+          verdict=$(python3 tools/claude_run_reached_model.py --execution-file "$EXECUTION_FILE") || rc=$?
+          echo "claude_run_reached_model.py exit code: ${rc:-0}"
+          echo "$verdict"
+          case "$verdict" in
+            "REACHED-MODEL: yes") echo "retry=false" >> "$GITHUB_OUTPUT"
+              echo "The secondary run did model work and then failed; it is NOT re-run on the primary." ;;
+            *) echo "retry=true" >> "$GITHUB_OUTPUT"
+              echo "The secondary run never reached the model; falling back to the PRIMARY account." ;;
+          esac
+
+      - name: Run Claude Code (primary account, fallback)
+        id: claude_primary
+        if: steps.auth.outputs.mode != 'none' && (steps.auth.outputs.secondary != 'true' || steps.secondary_check.outputs.retry == 'true')
+        uses: anthropics/claude-code-action@v1
+        with:
+          additional_permissions: *claude_permissions
+          allowed_bots: *claude_allowed_bots
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           anthropic_api_key: ${{ steps.auth.outputs.mode == 'api_key' && secrets.ANTHROPIC_API_KEY || '' }}
-          claude_args: |
-            --allowedTools "mcp__github_inline_comment__create_inline_comment,Bash(gh pr comment:*),Bash(gh pr diff:*),Bash(gh pr view:*),mcp__github_ci__get_ci_status,mcp__github_ci__get_workflow_run_details,mcp__github_ci__download_job_log"
+          claude_args: *claude_args
+
+      - name: Fail when no run completed
+        if: steps.claude_secondary.outcome == 'failure' && steps.claude_primary.outcome != 'success'
+        run: |
+          echo "::error::The secondary run failed and no primary fallback run succeeded (primary outcome: '${{ steps.claude_primary.outcome }}'; it is 'skipped' when the secondary had already reached the model, or when no primary credential is configured)."
+          exit 1
+
+      - name: Report which account served the run
+        if: always()
+        env:
+          SECONDARY_OUTCOME: ${{ steps.claude_secondary.outcome }}
+          PRIMARY_OUTCOME: ${{ steps.claude_primary.outcome }}
+        run: |
+          set -uo pipefail
+          if [ "$SECONDARY_OUTCOME" = "success" ]; then
+            line="Run served by the SECONDARY account (default)."
+          elif [ "$PRIMARY_OUTCOME" = "success" ] && [ "$SECONDARY_OUTCOME" = "failure" ]; then
+            line="Run served by the PRIMARY account (fallback): the secondary account failed before reaching the model."
+          elif [ "$PRIMARY_OUTCOME" = "success" ]; then
+            line="Run served by the PRIMARY account: CLAUDE_CODE_OAUTH_TOKEN_SECONDARY is not set, so there was no secondary attempt."
+          else
+            line="NO RUN COMPLETED (secondary: $SECONDARY_OUTCOME, primary: $PRIMARY_OUTCOME)."
+            echo "::warning::$line"
+          fi
+          echo "$line"
+          echo "$line" >> "$GITHUB_STEP_SUMMARY"
