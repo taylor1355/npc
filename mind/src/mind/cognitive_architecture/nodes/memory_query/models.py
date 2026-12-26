@@ -2,6 +2,8 @@
 
 from pydantic import BaseModel, Field
 
+MAX_QUERIES = 5
+
 
 class MemoryQueryInput(BaseModel):
     """Input for memory query generation"""
@@ -14,5 +16,7 @@ class MemoryQueryOutput(BaseModel):
     """Output from memory query generation"""
 
     queries: list[str] = Field(
-        description="List of diverse queries to search memory with", min_length=1, max_length=5
+        description="List of diverse queries to search memory with",
+        min_length=1,
+        max_length=MAX_QUERIES,
     )

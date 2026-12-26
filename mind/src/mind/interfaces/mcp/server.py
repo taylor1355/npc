@@ -12,14 +12,12 @@ from pydantic import ValidationError
 from mind.cognitive_architecture.actions import ActionType
 from mind.cognitive_architecture.memory.vector_db_memory import VectorDBMemory
 from mind.cognitive_architecture.nodes.base import recording_round_trips
-from mind.cognitive_architecture.nodes.memory_consolidation.node import MemoryConsolidationNode
 from mind.cognitive_architecture.observations import (
     ConversationObservation,
     MindEvent,
     MindEventType,
     Observation,
 )
-from mind.cognitive_architecture.state import PipelineState
 from mind.constants import DEFAULT_MEMORY_STORAGE_PATH
 from mind.logging_config import get_logger
 
@@ -442,7 +440,6 @@ class MCPServer:
             deadline = None
             started = None
             known_mind = self.minds.get(mind_id)
-            model_slug = known_mind.llm_model if known_mind is not None else ""
             entity_for_logs = known_mind.entity_id if known_mind is not None else "unknown"
 
             def _spent() -> dict | None:
@@ -453,7 +450,7 @@ class MCPServer:
                     spend,
                     per_step_ms={},
                     server_ms=int((time.monotonic() - started) * 1000),
-                    model=model_slug,
+                    model=known_mind.billed_model if known_mind is not None else "",
                 ).model_dump()
 
             try:
@@ -543,14 +540,14 @@ class MCPServer:
                         request_id,
                         "Pipeline did not select an action",
                         telemetry=DecisionTelemetry.from_pipeline_state(
-                            result, mind.llm_model
+                            result, mind.billed_model
                         ).model_dump(),
                     )
 
                 logger.info(
                     f"[{request_id}] Successfully processed decision for {mind_id}: {result.chosen_action.action}"
                 )
-                telemetry = DecisionTelemetry.from_pipeline_state(result, mind.llm_model)
+                telemetry = DecisionTelemetry.from_pipeline_state(result, mind.billed_model)
                 # wire_payload, not model_dump: a MOVE_TO names a place, and an act
                 # names a message or place, by this cycle's handle (p1, m3...);
                 # this is the one point where a handle becomes the real id the
@@ -629,41 +626,14 @@ class MCPServer:
 
             mind = self.minds[mind_id]
 
-            write_timestamp = mind.last_simulation_time
-            if write_timestamp is None:
+            if mind.last_simulation_time is None:
                 logger.warning(
                     f"Consolidating mind {mind_id} before it has ever decided - no observed "
                     "simulation time is available, so these memories are written without a "
                     "timestamp and will abstain on recency rather than claim a false one."
                 )
 
-            # Carrier state for the consolidation node. PipelineState requires an
-            # observation, and this call has none of its own - so this one is a
-            # STRUCTURAL placeholder and nothing is read from it. The memory
-            # timestamp is passed explicitly to the node, and place and cell now
-            # ride on each memory's own formation stamp (NPC-1476), which is what
-            # retired the "track the last observed location too" TODO that stood
-            # here: there is no last observed location to track, because the
-            # circumstances are recorded when the memory forms.
-            dummy_obs = Observation(
-                entity_id=mind.entity_id,
-                current_simulation_time=write_timestamp if write_timestamp is not None else 0,
-            )
-            dummy_state = PipelineState(
-                observation=dummy_obs,
-                daily_memories=mind.daily_memories,
-            )
-
-            # Run consolidation
-            consolidation_node = MemoryConsolidationNode(
-                mind.memory_store, write_timestamp=write_timestamp
-            )
-            await consolidation_node.process(dummy_state)
-
-            # Clear daily buffer and return count
-            count = len(mind.daily_memories)
-            mind.daily_memories.clear()
-
+            count = await mind.consolidate()
             return ConsolidationResponse(status="success", consolidated_count=count)
 
         @self.mcp.tool()

@@ -31,7 +31,7 @@ Update the working memory with:
 - Declaration markers are speaker-authored meaning. A `[farewell]` message means that speaker is closing their participation; keep the words and declaration behaviorally consistent.
 - `<key>` markers name the remark each message was recorded as saying - the same vocabulary you name your own turns in.
 
-**Name the remark your words say.** Whenever a "Remarks You Can Name" section appears below, every `act_in_interaction` turn in that conversation must set `utterance_element` to one key from it: the remark your words actually say, not the closest-sounding one. Use `response` for a plain reply, and the greeting, greeting-reply and farewell remarks for those. A remark marked `[declares K via p1, p2]` says something with consequences, so the same turn must set those parameters; a remark with no `declares` mark must set none of them, and one turn declares at most one thing. You still write your own words in `message` - the gloss only shows what the remark means, with `{{slot}}` standing for what your words fill in.
+**Name the remark your words say.** Whenever a "Remarks You Can Name" section appears below, every `act_in_interaction` turn in that conversation must set `utterance_element` to one key from it: the remark your words actually say, not the closest-sounding one. Use `response` for a plain reply, and the greeting, greeting-reply and farewell remarks for those. A remark marked `[declares K via p1, p2]` says something with consequences, so the same turn must set those parameters; a remark with no `declares` mark must set none of them, and one turn declares at most one thing. A mark `[sets p=v]` gives the exact value: copy `p` with the value `v` into the parameters. You still write your own words in `message` - the gloss only shows what the remark means, with `{{slot}}` standing for what your words fill in.
 
 **Keeping working memory current:**
 - Recent events show actions you just took - update working memory to reflect their outcomes
@@ -67,6 +67,7 @@ Model what action this person would naturally take given the working memory you 
   - Example: "Too far away" → move adjacent first, then retry
   - Example: "Already in use" → wait or find alternative
 - If movement was blocked by an entity you want to interact with, you're likely now adjacent - try using `interact_with` instead of moving again
+- Only use an interaction the entity lists in the current observation; an entity that lists none offers nothing right now, so choose something else
 - Recent events provide crucial context about what just happened
 - The action should feel psychologically authentic, not necessarily optimal
 
@@ -75,7 +76,7 @@ Include any required parameters for the chosen action.
 
 **Asking a container for a kind.** `interact_with` accepts an optional `request_type`, an item kind, to take that kind from a container rather than whatever comes first. "Containers you remember" lists what you believe each holds, as of when you last looked; it may have changed since. Asking for a kind you do not believe is there is refused; omit `request_type` to look or take without naming one.
 
-**Using the Goal Options menu.** When a "Goal Options" section appears below, it lists the concrete moves this person's subconscious has already sized up, each with an `option_id` and a score. If the action you choose is one of those entries, copy its `option_id` verbatim into `selected_option_id`, make the action and parameters describe that option's first step exactly, and give a one-sentence `selection_rationale`; the simulation uses that id to recover details the action alone cannot carry. You are equally free to act off-menu (responding to a bid, acting within an interaction, or doing something the menu never offered) — in that case omit `selected_option_id` entirely. Option ids are only valid for this one decision; never reuse one from memory.
+**Using the Goal Options menu.** When a "Goal Options" section appears below, it lists the concrete moves this person's subconscious has already sized up, each with an `option_id` and a score. If the action you choose is one of those entries, copy its `option_id` verbatim into `selected_option_id`, make the action and parameters describe that option's first step exactly (same action name, same parameters), and give a one-sentence `selection_rationale`; the simulation uses that id to recover details the action alone cannot carry. You are equally free to act off-menu (responding to a bid, acting within an interaction, doing something the menu never offered, or walking up to a thing before using it when the option's first step is using it) — in that case omit `selected_option_id` entirely. Option ids are only valid for this one decision; never reuse one from memory.
 
 ### 4. Optionally request domain evidence
 

@@ -29,6 +29,31 @@ The base directory is `$MIND_HOME` when set, otherwise the user config directory
 Credentials and the cache (`cache/`) live there, never inside the checkout or the
 installed package, so they survive upgrades and work for a non-editable install.
 
+#### Running on a Claude subscription
+
+`MIND_LLM_PROVIDER` chooses who pays for a mind's thinking:
+
+| Value | Behaviour |
+|---|---|
+| `openrouter` (default) | Every call goes to OpenRouter and needs the key above. |
+| `claude_subscription` | Every call runs headless `claude -p` on the account in `CLAUDE_CONFIG_DIR`. No OpenRouter key is needed, and nothing falls back to one. |
+| `auto` | Uses the subscription while an account has quota to spare, OpenRouter otherwise. Needs the key. |
+
+`auto` reads the raw usage readings in `~/.claude/dashboard/quota.json`. An account is
+abundant when its supply ratio is at least 1.60 or it is marked `spoilage_harvest`. A
+missing, unreadable or more than 6-hour-old reading counts as unmeasured and goes to
+OpenRouter. A set `CLAUDE_CONFIG_DIR` restricts the choice to that one account.
+
+| Variable | Purpose |
+|---|---|
+| `MIND_CLAUDE_MODEL` | Claude model to use. By default Gemini slugs map to Haiku and Sonnet slugs to Sonnet. |
+| `MIND_CLAUDE_CLI` | Path to the `claude` executable, when it is not on `PATH`. |
+| `MIND_CLAUDE_MAX_CALLS` | CLI processes allowed at once (default 6). |
+| `MIND_QUOTA_PATH` | Quota file to read instead of the default. |
+
+Each call starts a CLI process, so a decision is slower than over HTTP: about 10 s on an
+idle machine and more on a busy one, against the server's 50 s deadline.
+
 ### Run MCP Server
 
 ```bash

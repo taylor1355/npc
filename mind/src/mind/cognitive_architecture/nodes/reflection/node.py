@@ -98,7 +98,7 @@ class ReflectionNode(LLMNode):
     step_name = "reflection"
 
     def __init__(self, llm: BaseChatModel):
-        raw = (Path(__file__).parent / "prompt.md").read_text()
+        raw = (Path(__file__).parent / "prompt.md").read_text(encoding="utf-8")
         if raw.count(CACHE_BREAKPOINT_MARKER) != 1:
             raise ValueError(
                 f"prompt.md must contain exactly one cache-breakpoint marker, "
@@ -136,7 +136,7 @@ class ReflectionNode(LLMNode):
         self.cache_control = True
 
     def prepare_output(self, data, state):
-        """Fill an omitted reply addressee before validation (validation is pure)."""
+        """Fill what the named remark already fixes before validation (validation is pure)."""
         if not isinstance(data, dict) or "chosen_action" not in data:
             return data
         return {**data, "chosen_action": normalize_remark_reply(data["chosen_action"], state)}

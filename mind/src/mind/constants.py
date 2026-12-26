@@ -24,6 +24,11 @@ DEFAULT_LARGE_MODEL = SONNET  # High quality for complex reasoning
 # that 400s on an unrecognised key must not take the pipeline down.
 CACHE_CONTROL_MODELS = frozenset({SONNET, GEMINI_FLASH, GEMINI_FLASH_LITE})
 
+# Slug prefix for calls served by a Claude subscription through the CLI. The adapter
+# turns a cache breakpoint into the CLI's (cached) system prompt, so every model behind
+# this prefix accepts one.
+SUBSCRIPTION_MODEL_PREFIX = "claude-subscription/"
+
 # Prefix length (characters) below which requesting a breakpoint is pointless:
 # every relevant provider minimum is >= 1,024 tokens, roughly 4 KB of text.
 MIN_CACHEABLE_PREFIX_CHARS = 4 * 1024
@@ -152,3 +157,18 @@ IMPORTANCE_SCALE_MAX = 10.0
 # extra embedding. A true whole-stream scan is deliberately not attempted here.
 CANDIDATE_POOL_MULTIPLIER = 10
 MIN_CANDIDATE_POOL = 30
+
+# Memory Consolidation
+#
+# What one mind may spend on consolidation per game day. Mirrors the simulation's
+# CognitiveBudget.CONSOLIDATION_TOKEN_CEILING_PER_DAY (NPC-593).
+CONSOLIDATION_TOKEN_CEILING_PER_DAY = 5000
+
+# Tokens held back from the prompt for the reply, plus what the Claude CLI adds to every
+# call (about 700). The prompt is sized before the call because spend is only known after.
+CONSOLIDATION_RESPONSE_ALLOWANCE = 2500
+
+# Deliberately low for English prose (about 4), so the estimate errs towards a smaller prompt.
+CONSOLIDATION_CHARS_PER_TOKEN = 3
+
+GAME_MINUTES_PER_DAY = 1440

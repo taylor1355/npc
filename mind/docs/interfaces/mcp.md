@@ -280,6 +280,10 @@ duration.
 
 Moves daily memories from buffer to long-term ChromaDB storage. Typically called at natural break points like sleep or scene transitions.
 
+Verbatim repeats formed in the same place are merged. With three or more memories, one LLM call then names re-worded duplicates and draws up to three causal insights, each resting on at least two of the day's memories. The model only selects and adds: surviving memories keep their own words, importance and formation stamp, insights are tagged `insight` and claim no place, and if the call fails every memory is stored as it was. The call is sized to fit `CONSOLIDATION_TOKEN_CEILING_PER_DAY` (5,000 tokens per mind per game day, shared between naps); a day with no budget left is stored without reflection.
+
+`consolidated_count` is the number of memories taken from the buffer, not the number of rows written.
+
 ### cleanup_mind
 
 Releases a mind from memory while **retaining** its persisted collection. Drops the in-memory `Mind` (freeing its pipeline and working state) but deliberately does *not* delete the ChromaDB collection, so a later `relink_mind` can re-attach and recover the mind's long-term memory. Use `forget_mind` to actually erase memory.
@@ -411,7 +415,7 @@ python -m mind.interfaces.mcp.main --help
 
 ### Configuration
 
-Set `OPENROUTER_API_KEY` environment variable for LLM access.
+Set `OPENROUTER_API_KEY` for LLM access, or `MIND_LLM_PROVIDER=claude_subscription` to run on a Claude subscription without it. See "Configuration" in the README.
 
 ### Server Output
 

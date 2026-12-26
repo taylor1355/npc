@@ -319,6 +319,26 @@ class TestFixedFieldRemarks:
         assert "addressee_ids" not in params, "normalization returns a new dict"
         Action.model_validate(normalized, context={"state": state})
 
+    def test_an_omitted_fixed_field_is_filled_by_normalization(self):
+        remark, reply = _stance()
+        name, value = next(iter(remark.fields.items()))
+        params = _stance_params(remark, reply)
+        del params[name]
+        state = _state_with_message()
+
+        normalized = _normalized(params, state)
+
+        assert normalized["parameters"][name] == value
+        assert name not in params, "normalization returns a new dict"
+        Action.model_validate(normalized, context={"state": state})
+
+    def test_a_contradicting_fixed_field_is_left_for_validation(self):
+        remark, reply = _stance()
+        name = next(iter(remark.fields))
+        params = {**_stance_params(remark, reply), name: "something_else"}
+
+        assert _normalized(params, _state_with_message())["parameters"][name] == "something_else"
+
     def test_validating_twice_is_idempotent(self):
         remark, reply = _stance()
         state = _state_with_message("npc_b")

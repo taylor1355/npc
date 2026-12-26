@@ -37,8 +37,10 @@ src/mind/
 │   │   │   ├── node.py
 │   │   │   ├── models.py            # ReflectionOutput
 │   │   │   └── prompt.md            # Split at a cache-breakpoint marker
-│   │   └── memory_consolidation/    # Daily → long-term storage
-│   │       └── node.py
+│   │   └── memory_consolidation/    # Daily → long-term storage, dedup + insights
+│   │       ├── node.py
+│   │       ├── models.py
+│   │       └── prompt.md
 │   └── memory/
 │       └── vector_db_memory.py      # ChromaDB backend
 ├── interfaces/mcp/                  # MCP server interface
@@ -47,7 +49,8 @@ src/mind/
 │   ├── models.py                    # MindConfig, validation
 │   └── main.py                      # Server entry point
 ├── apis/                            # LLM integration
-│   ├── langchain_llm.py             # Primary LLM client (OpenRouter)
+│   ├── langchain_llm.py             # get_llm(): provider switch (MIND_LLM_PROVIDER)
+│   ├── subscription_llm.py          # Claude subscription via headless `claude -p`
 │   ├── llm_client.py                # Direct OpenAI client
 │   └── messages.py                  # Message utilities
 └── prompts/                         # Legacy prompt templates (archived)
@@ -88,6 +91,23 @@ round-trips against the 30 a clean run needs), which puts the all-cycles mean at
 9,110 with a median of 5,962 — a distribution about the provider's failure rate
 as much as about the pipeline. The harness prints both, labelled, and flags any
 excess over `2 x cycles`. NPC-1318's comment carries the retry root cause.
+
+**Behaviour and retries over whole days: the mock-world gym.** `tools/mock_world_gym.py`
+plays eight 10-25 turn arcs through the real MCP tools against a small deterministic
+world, and reports the retry rate, tokens, a rubric and transcripts. The world is
+deterministic; a live model is not. It refuses to spend OpenRouter money without
+`--allow-paid`.
+
+```bash
+PYTHONPATH=$PWD uv run --frozen python tools/mock_world_gym.py --dry-run
+PYTHONPATH=$PWD MIND_LLM_PROVIDER=claude_subscription uv run --frozen \
+  python tools/mock_world_gym.py --out /tmp/gym          # run.json + report.md
+PYTHONPATH=$PWD uv run --frozen python tools/mock_world_gym.py --replay /tmp/gym/run.json
+```
+
+"Replies repaired without a retry" counts replies a node's `prepare_output` reshaped.
+Read it beside the retry rate: a repaired reply cost nothing extra, but the model still
+got the shape wrong.
 
 **No delta is claimed against the historical 5,367 tok/cycle figure** (NPC-1318,
 2026-08-20), and none is recoverable. That harness was never committed; its

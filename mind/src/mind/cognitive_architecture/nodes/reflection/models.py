@@ -8,13 +8,13 @@ from mind.cognitive_architecture.working_memory import NewMemory, WorkingMemory
 
 
 class ReflectionOutput(BaseModel):
-    """Both products of one reflection.
-
-    Field order is load-bearing: the model emits the working-memory update
-    BEFORE the action, so the action is generated conditioned on the assessment
-    it just wrote. Flat rather than nested -- a nested schema costs extra
-    format-instruction tokens for no gain and makes partial salvage harder.
-    """
+    # Both products of one reflection. A comment, not a docstring: pydantic puts a
+    # docstring in the JSON schema, so it would be sent to the model on every call.
+    #
+    # Field order is load-bearing: the model emits the working-memory update
+    # BEFORE the action, so the action is generated conditioned on the assessment
+    # it just wrote. Flat rather than nested -- a nested schema costs extra
+    # format-instruction tokens for no gain and makes partial salvage harder.
 
     updated_working_memory: WorkingMemory = Field(
         description="Updated working memory incorporating current situation, goals, emotional state, and events"

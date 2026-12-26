@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from langchain_core.messages import AIMessage
+from pydantic import ValidationError
 
 from mind.cognitive_architecture.nodes.memory_query.node import MemoryQueryNode
 from mind.cognitive_architecture.observations import Observation, StatusObservation
@@ -159,3 +160,31 @@ class TestMemoryQueryNode:
             assert "test_npc" in record.getMessage(), (
                 f"Unattributed log record: {record.getMessage()!r}"
             )
+
+    @pytest.mark.parametrize(
+        ("reply", "expected"),
+        [
+            ('["a", "b"]', ["a", "b"]),
+            ('[{"query": "a"}, {"query": "b"}]', ["a", "b"]),
+            ('{"queries": [{"query": "a"}, " b ", "", "a"]}', ["a", "b"]),
+            ('{"queries": "a"}', ["a"]),
+            ('{"queries": ["1", "2", "3", "4", "5", "6", "7"]}', ["1", "2", "3", "4", "5"]),
+        ],
+    )
+    async def test_a_usable_near_miss_is_read_without_a_retry(
+        self, node, mock_llm, basic_state, reply, expected
+    ):
+        mock_llm.ainvoke.return_value = AIMessage(content=reply)
+
+        result = await node.process(basic_state)
+
+        assert result.memory_queries == expected
+        assert mock_llm.ainvoke.call_count == 1
+
+    @pytest.mark.parametrize("reply", ["{}", "[]", '{"queries": []}', "I cannot do that."])
+    async def test_a_reply_with_no_query_is_still_refused(self, node, mock_llm, basic_state, reply):
+        mock_llm.ainvoke.return_value = AIMessage(content=reply)
+
+        with pytest.raises(ValidationError):
+            await node.process(basic_state)
+        assert mock_llm.ainvoke.call_count == 3
