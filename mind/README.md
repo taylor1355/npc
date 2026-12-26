@@ -29,7 +29,7 @@ The base directory is `$MIND_HOME` when set, otherwise the user config directory
 Credentials and the cache (`cache/`) live there, never inside the checkout or the
 installed package, so they survive upgrades and work for a non-editable install.
 
-#### Running on a Claude subscription
+#### Running on a subscription
 
 `MIND_LLM_PROVIDER` chooses who pays for a mind's thinking:
 
@@ -37,12 +37,13 @@ installed package, so they survive upgrades and work for a non-editable install.
 |---|---|
 | `openrouter` (default) | Every call goes to OpenRouter and needs the key above. |
 | `claude_subscription` | Every call runs headless `claude -p` on the account in `CLAUDE_CONFIG_DIR`. No OpenRouter key is needed, and nothing falls back to one. |
-| `auto` | Uses the subscription while an account has quota to spare, OpenRouter otherwise. Needs the key. |
+| `opencode` | Every call runs `opencode run` on the OpenCode Go subscription signed in on this machine. No OpenRouter key is needed, and nothing falls back to one. |
+| `auto` | Uses the Claude subscription while an account has quota to spare, then OpenCode Go if available, then OpenRouter. Needs the key. |
 
 `auto` reads the raw usage readings in `~/.claude/dashboard/quota.json`. An account is
 abundant when its supply ratio is at least 1.60 or it is marked `spoilage_harvest`. A
 missing, unreadable or more than 6-hour-old reading counts as unmeasured and goes to
-OpenRouter. A set `CLAUDE_CONFIG_DIR` restricts the choice to that one account.
+the next route. A set `CLAUDE_CONFIG_DIR` restricts the choice to that one account.
 
 | Variable | Purpose |
 |---|---|
@@ -53,6 +54,39 @@ OpenRouter. A set `CLAUDE_CONFIG_DIR` restricts the choice to that one account.
 
 Each call starts a CLI process, so a decision is slower than over HTTP: about 10 s on an
 idle machine and more on a busy one, against the server's 50 s deadline.
+
+##### OpenCode Go
+
+Sign in with `opencode auth login`, then check that the plan answers:
+
+```bash
+opencode run --pure --format json -m opencode-go/kimi-k3.1-pro "Reply with just the word OK"
+```
+
+An `Invalid credential` (401) event means the stored key is no longer accepted: sign in again.
+
+| Variable | Purpose |
+|---|---|
+| `MIND_OPENCODE_MODEL` | Model to run (default `opencode-go/kimi-k3.1-pro`). Must start with `opencode-go/`: other OpenCode providers bill per token. |
+| `MIND_OPENCODE_FALLBACK` | Whether `auto` may use OpenCode Go. `1` allows it, `0` forbids it, unset allows it when the CLI is installed. |
+| `MIND_OPENCODE_ATTACH_URL` | A running server to use instead of starting one per call. |
+| `MIND_OPENCODE_CLI` | Path to the `opencode` executable, when it is not on `PATH`. |
+| `MIND_OPENCODE_MAX_CALLS` | CLI processes allowed at once (default 6). |
+
+Every `*_API_KEY` except `OPENCODE_API_KEY` is withheld from the CLI, as are your
+`~/.claude/CLAUDE.md` and session history.
+
+For a warm server, run `python -m mind.apis.opencode_serve --port 4096` and set
+`MIND_OPENCODE_ATTACH_URL=http://127.0.0.1:4096`. A plain `opencode serve` is refused: it
+lacks the tool-free agent, and OpenCode would silently use its coding agent instead.
+
+Two things only the OpenCode account controls:
+
+- **Overage.** With "Use balance" on, Go bills a pay-as-you-go balance once its limits are
+  reached. Turn it off to keep the cost flat.
+- **Permitted use.** OpenCode's [Go docs](https://opencode.ai/docs/go/) say the plan is
+  designed for coding agents and that traffic is monitored for abuse. NPC decisions are not
+  coding traffic, so ask OpenCode before relying on this for a running game.
 
 ### Run MCP Server
 

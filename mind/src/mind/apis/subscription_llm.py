@@ -1,18 +1,22 @@
-"""Run minds on a Claude subscription instead of paid OpenRouter calls.
+"""Run minds on a flat-rate subscription instead of paid OpenRouter calls.
 
-Two chat models live here:
+Three chat models live here:
 
 - ``ClaudeSubscriptionChatModel`` sends each call through the headless Claude CLI
   (``claude -p --output-format json``), which bills the subscription signed in under
   ``CLAUDE_CONFIG_DIR``. No API key is read, and any that is set is withheld from the
   child process so a call can never fall through to per-token API billing.
-- ``SupplyRoutedChatModel`` (``MIND_LLM_PROVIDER=auto``) decides per call: the
-  subscription while ``choose_abundant_pool`` finds spare quota, OpenRouter otherwise.
+- ``OpenCodeSubscriptionChatModel`` sends each call through ``opencode run --format json``
+  on the OpenCode Go subscription, under the same rule about API keys.
+- ``SupplyRoutedChatModel`` (``MIND_LLM_PROVIDER=auto``) decides per call: the Claude
+  subscription while ``choose_abundant_pool`` finds spare quota, then OpenCode Go when it
+  is available, OpenRouter otherwise.
 
 Importing this module reads no credentials, spawns nothing and needs no CLI installed.
 """
 
 import asyncio
+import base64
 import glob
 import hashlib
 import json
@@ -23,7 +27,8 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable
+import urllib.request
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -69,7 +74,7 @@ _OAUTH_TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN"
 
 
 class SubscriptionLLMError(RuntimeError):
-    """The Claude CLI could not produce a reply (missing, signed out, over quota, ...)."""
+    """A subscription CLI could not produce a reply (missing, signed out, over quota, ...)."""
 
 
 # ---------------------------------------------------------------------------
@@ -233,49 +238,65 @@ def _schema_of(schema: dict | type) -> dict:
     raise TypeError("schema must be a Pydantic model class or a JSON schema dict")
 
 
-class ClaudeSubscriptionChatModel(BaseChatModel):
-    """A chat model backed by ``claude -p`` and the signed-in subscription.
+def _run_process(
+    name: str,
+    command: list[str],
+    prompt: str,
+    *,
+    env: dict[str, str],
+    slots: threading.BoundedSemaphore,
+    timeout: float,
+    on_start: Callable[[subprocess.Popen], None],
+) -> tuple[str, str, int]:
+    """``(stdout, stderr, exit code)`` of one CLI call; ``timeout`` includes the slot wait."""
+    deadline = time.monotonic() + timeout
+    if not slots.acquire(timeout=timeout):
+        raise TimeoutError(f"No {name} slot came free within {timeout:g} s")
+    try:
+        try:
+            process = subprocess.Popen(
+                command,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+                # Away from any repository whose settings the CLI would pick up.
+                cwd=tempfile.gettempdir(),
+                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+            )
+        except OSError as error:
+            raise SubscriptionLLMError(f"Could not start the {name}: {error}") from error
+        try:
+            on_start(process)
+            stdout, stderr = process.communicate(
+                prompt, timeout=max(0.1, deadline - time.monotonic())
+            )
+        except subprocess.TimeoutExpired as error:
+            raise TimeoutError(f"{name} exceeded {timeout:g} s") from error
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.communicate()
+    finally:
+        slots.release()
+    return stdout, stderr, process.returncode
 
-    The CLI has no temperature or stop-sequence control, so replies are not
+
+class _CliChatModel(BaseChatModel):
+    """A chat model whose every call is one CLI process.
+
+    The CLIs have no temperature or stop-sequence control, so replies are not
     deterministic and ``stop`` is refused rather than ignored.
     """
 
-    model: str = "haiku"
-    # None inherits CLAUDE_CONFIG_DIR, or the CLI's default account when that is unset.
-    config_dir: str | None = None
-    effort: str = "low"
     timeout: float = 45.0
-
-    @property
-    def _llm_type(self) -> str:
-        return "claude-subscription"
-
-    @property
-    def model_name(self) -> str:
-        """Provider-qualified slug, so telemetry never attributes the tokens to OpenRouter."""
-        return f"{constants.SUBSCRIPTION_MODEL_PREFIX}{self.model}"
 
     @property
     def billed_model(self) -> str:
         return self.model_name
-
-    def _command(self, system_prompt: str, json_schema: dict | None) -> list[str]:
-        command = [
-            find_claude_cli(),
-            "-p",
-            "--output-format=json",
-            f"--model={self.model}",
-            f"--effort={self.effort}",
-            # A pure completion: no tools, project instructions, hooks, MCP or saved session.
-            "--tools=",
-            "--safe-mode",
-            "--strict-mcp-config",
-            "--no-session-persistence",
-            f"--system-prompt-file={_system_prompt_file(system_prompt)}",
-        ]
-        if json_schema is not None:
-            command.append(f"--json-schema={json.dumps(json_schema, separators=(',', ':'))}")
-        return command
 
     def _run_cli(
         self,
@@ -283,63 +304,12 @@ class ClaudeSubscriptionChatModel(BaseChatModel):
         json_schema: dict | None,
         on_start: Callable[[subprocess.Popen], None] = lambda process: None,
     ) -> AIMessage:
-        config_dir = self.config_dir or os.environ.get(CLAUDE_CONFIG_DIR_ENV)
-        # The CLI would create a missing directory and then report "not logged in".
-        if config_dir and not os.path.isdir(config_dir):
-            raise SubscriptionLLMError(f"{CLAUDE_CONFIG_DIR_ENV} does not exist: {config_dir}")
-
-        system_prompt, prompt = render_prompt(messages)
-        command = self._command(system_prompt, json_schema)
-        deadline = time.monotonic() + self.timeout
-        if not _cli_slots.acquire(timeout=self.timeout):
-            raise TimeoutError(f"No Claude CLI slot came free within {self.timeout:g} s")
-        try:
-            try:
-                process = subprocess.Popen(
-                    command,
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    env=_child_environment(config_dir),
-                    # Away from any repository whose settings the CLI would pick up.
-                    cwd=tempfile.gettempdir(),
-                    creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
-                )
-            except OSError as error:
-                raise SubscriptionLLMError(f"Could not start the Claude CLI: {error}") from error
-            try:
-                on_start(process)
-                stdout, stderr = process.communicate(
-                    prompt, timeout=max(0.1, deadline - time.monotonic())
-                )
-            except subprocess.TimeoutExpired as error:
-                raise TimeoutError(f"Claude CLI exceeded {self.timeout:g} s") from error
-            finally:
-                if process.poll() is None:
-                    process.kill()
-                    process.communicate()
-        finally:
-            _cli_slots.release()
-
-        try:
-            payload = json.loads(stdout)
-        except json.JSONDecodeError:
-            payload = None
-        if not isinstance(payload, dict):
-            detail = (stderr or stdout).strip()[:500]
-            raise SubscriptionLLMError(f"Claude CLI exited {process.returncode}: {detail}")
-        if payload.get("is_error") or process.returncode != 0:
-            reason = payload.get("result") or payload.get("subtype") or "unknown error"
-            raise SubscriptionLLMError(f"Claude CLI call failed: {reason}")
-        return _to_message(payload)
+        raise NotImplementedError
 
     @staticmethod
     def _refuse_stop(stop: list[str] | None) -> None:
         if stop:
-            raise ValueError("The Claude CLI does not support stop sequences")
+            raise ValueError("Subscription CLIs do not support stop sequences")
 
     def _generate(
         self,
@@ -393,7 +363,7 @@ class ClaudeSubscriptionChatModel(BaseChatModel):
     def with_structured_output(
         self, schema: dict | type, *, include_raw: bool = False, **kwargs: Any
     ) -> Runnable:
-        """Constrain replies to ``schema`` with the CLI's own JSON-schema enforcement.
+        """Constrain replies to ``schema``, by whatever means ``_run_cli`` has for it.
 
         Returns validated model instances for a Pydantic class, dicts for a JSON schema.
         """
@@ -412,6 +382,328 @@ class ClaudeSubscriptionChatModel(BaseChatModel):
 
         bound = self.bind(json_schema=_schema_of(schema))
         return bound | RunnableLambda(parse_with_raw if include_raw else parse)
+
+
+class ClaudeSubscriptionChatModel(_CliChatModel):
+    """A chat model backed by ``claude -p`` and the signed-in subscription."""
+
+    model: str = "haiku"
+    # None inherits CLAUDE_CONFIG_DIR, or the CLI's default account when that is unset.
+    config_dir: str | None = None
+    effort: str = "low"
+
+    @property
+    def _llm_type(self) -> str:
+        return "claude-subscription"
+
+    @property
+    def model_name(self) -> str:
+        """Provider-qualified slug, so telemetry never attributes the tokens to OpenRouter."""
+        return f"{constants.SUBSCRIPTION_MODEL_PREFIX}{self.model}"
+
+    def _command(self, system_prompt: str, json_schema: dict | None) -> list[str]:
+        command = [
+            find_claude_cli(),
+            "-p",
+            "--output-format=json",
+            f"--model={self.model}",
+            f"--effort={self.effort}",
+            # A pure completion: no tools, project instructions, hooks, MCP or saved session.
+            "--tools=",
+            "--safe-mode",
+            "--strict-mcp-config",
+            "--no-session-persistence",
+            f"--system-prompt-file={_system_prompt_file(system_prompt)}",
+        ]
+        if json_schema is not None:
+            command.append(f"--json-schema={json.dumps(json_schema, separators=(',', ':'))}")
+        return command
+
+    def _run_cli(
+        self,
+        messages: list[BaseMessage],
+        json_schema: dict | None,
+        on_start: Callable[[subprocess.Popen], None] = lambda process: None,
+    ) -> AIMessage:
+        config_dir = self.config_dir or os.environ.get(CLAUDE_CONFIG_DIR_ENV)
+        # The CLI would create a missing directory and then report "not logged in".
+        if config_dir and not os.path.isdir(config_dir):
+            raise SubscriptionLLMError(f"{CLAUDE_CONFIG_DIR_ENV} does not exist: {config_dir}")
+
+        system_prompt, prompt = render_prompt(messages)
+        stdout, stderr, returncode = _run_process(
+            "Claude CLI",
+            self._command(system_prompt, json_schema),
+            prompt,
+            env=_child_environment(config_dir),
+            slots=_cli_slots,
+            timeout=self.timeout,
+            on_start=on_start,
+        )
+        try:
+            payload = json.loads(stdout)
+        except json.JSONDecodeError:
+            payload = None
+        if not isinstance(payload, dict):
+            detail = (stderr or stdout).strip()[:500]
+            raise SubscriptionLLMError(f"Claude CLI exited {returncode}: {detail}")
+        if payload.get("is_error") or returncode != 0:
+            reason = payload.get("result") or payload.get("subtype") or "unknown error"
+            raise SubscriptionLLMError(f"Claude CLI call failed: {reason}")
+        return _to_message(payload)
+
+
+# ---------------------------------------------------------------------------
+# OpenCode Go
+# ---------------------------------------------------------------------------
+
+OPENCODE_CLI_ENV = "MIND_OPENCODE_CLI"
+OPENCODE_MODEL_ENV = "MIND_OPENCODE_MODEL"
+OPENCODE_ATTACH_ENV = "MIND_OPENCODE_ATTACH_URL"
+OPENCODE_FALLBACK_ENV = "MIND_OPENCODE_FALLBACK"
+DEFAULT_OPENCODE_MODEL = f"{constants.OPENCODE_MODEL_PREFIX}kimi-k3.1-pro"
+
+MAX_CONCURRENT_OPENCODE_CALLS = int(os.environ.get("MIND_OPENCODE_MAX_CALLS", "6"))
+_opencode_slots = threading.BoundedSemaphore(MAX_CONCURRENT_OPENCODE_CALLS)
+
+# OpenCode's default agent is a coding assistant: 30 KB of system prompt and ten tools
+# that can edit files. This one is a plain completion.
+OPENCODE_AGENT = "npc-mind"
+OPENCODE_CONFIG = {
+    "agent": {
+        OPENCODE_AGENT: {
+            "mode": "primary",
+            "prompt": DEFAULT_SYSTEM_PROMPT,
+            "permission": {"*": "deny"},
+        }
+    },
+    "share": "disabled",
+    "autoupdate": False,
+}
+
+
+def find_opencode_cli() -> str:
+    """Path of the OpenCode CLI: ``$MIND_OPENCODE_CLI``, PATH, then the Windows installer's."""
+    override = os.environ.get(OPENCODE_CLI_ENV)
+    if override:
+        return override
+    found = shutil.which("opencode")
+    if found:
+        return found
+    installed = glob.glob(
+        os.path.join(
+            os.environ.get("LOCALAPPDATA", ""), "Programs", "OpenCode", "*", "opencode.exe"
+        )
+    )
+    if installed:
+        return max(installed, key=os.path.getmtime)
+    raise SubscriptionLLMError(
+        f"OpenCode CLI not found. Install it, or set {OPENCODE_CLI_ENV} to its full path."
+    )
+
+
+def opencode_model() -> str:
+    """``$MIND_OPENCODE_MODEL`` or the default. Only Go models: other providers bill per token."""
+    model = os.environ.get(OPENCODE_MODEL_ENV, "").strip() or DEFAULT_OPENCODE_MODEL
+    prefix = constants.OPENCODE_MODEL_PREFIX
+    if not model.startswith(prefix) or model == prefix:
+        raise ValueError(f"{OPENCODE_MODEL_ENV}={model!r} must look like {prefix}<model>")
+    return model
+
+
+def opencode_fallback_enabled() -> bool:
+    """Whether ``auto`` may use OpenCode Go: ``$MIND_OPENCODE_FALLBACK``, else if installed."""
+    setting = os.environ.get(OPENCODE_FALLBACK_ENV, "").strip().lower()
+    if setting:
+        return setting not in {"0", "false", "no", "off"}
+    try:
+        find_opencode_cli()
+    except SubscriptionLLMError:
+        return False
+    return True
+
+
+def _opencode_environment() -> dict[str, str]:
+    """The CLI's environment: no per-token credential, no personal instructions or history."""
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in _BILLING_ENV
+        # OPENCODE_API_KEY is the Go subscription's own key, not a per-token one.
+        and (key.upper() == "OPENCODE_API_KEY" or not key.upper().endswith("_API_KEY"))
+    }
+    env["OPENCODE_CONFIG_CONTENT"] = json.dumps(OPENCODE_CONFIG)
+    # Without this the operator's ~/.claude/CLAUDE.md is sent along with every prompt.
+    env["OPENCODE_DISABLE_CLAUDE_CODE"] = "1"
+    # Every run is saved as a session; keep a village's out of the operator's history.
+    env["OPENCODE_DB"] = ":memory:"
+    # OpenCode believes PWD over its real working directory, and would load the project
+    # instructions and config of whatever repository the mind was started from.
+    env["PWD"] = tempfile.gettempdir()
+    return env
+
+
+_checked_servers: set[str] = set()
+
+
+def _check_opencode_server(url: str) -> None:
+    """Refuse a server without our agent: OpenCode would silently use its coding agent."""
+    if url in _checked_servers:
+        return
+    request = urllib.request.Request(f"{url.rstrip('/')}/agent")
+    password = os.environ.get("OPENCODE_SERVER_PASSWORD")
+    if password:
+        user = os.environ.get("OPENCODE_SERVER_USERNAME") or "opencode"
+        token = base64.b64encode(f"{user}:{password}".encode()).decode()
+        request.add_header("Authorization", f"Basic {token}")
+    try:
+        with urllib.request.urlopen(request, timeout=5) as response:
+            names = {agent["name"] for agent in json.load(response)}
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise SubscriptionLLMError(f"No usable OpenCode server at {url}: {error}") from error
+    if OPENCODE_AGENT not in names:
+        raise SubscriptionLLMError(
+            f"The OpenCode server at {url} has no {OPENCODE_AGENT!r} agent. Start it with "
+            "`python -m mind.apis.opencode_serve`."
+        )
+    _checked_servers.add(url)
+
+
+def _opencode_message(stdout: str, stderr: str, returncode: int, model: str) -> AIMessage:
+    """``opencode run --format json`` events -> AIMessage.
+
+    One JSON object per line. ``text`` parts carry the reply, ``step_finish`` the usage and
+    ``error`` a failure; the shapes are those of OpenCode 1.18.29.
+    """
+    text: list[str] = []
+    steps: list[dict] = []
+    for line in stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        part = event.get("part") or {}
+        if event.get("type") == "error":
+            error = event.get("error") or {}
+            data = error.get("data") or {}
+            reason = data.get("message") or error.get("name") or "unknown error"
+            status = data.get("statusCode")
+            if status:
+                reason += f" (HTTP {status})"
+            if status == 401:
+                reason += "; sign in again with `opencode auth login`"
+            raise SubscriptionLLMError(f"OpenCode call failed: {reason}")
+        if event.get("type") == "text":
+            text.append(part.get("text") or "")
+        elif event.get("type") == "step_finish":
+            steps.append(part)
+    if returncode != 0 or not "".join(text).strip():
+        detail = (stderr or stdout).strip()[-500:] or "no reply"
+        raise SubscriptionLLMError(f"OpenCode exited {returncode}: {detail}")
+
+    content = _strip_fences("".join(text))
+    metadata: dict[str, Any] = {"model_name": model}
+    usages = [step["tokens"] for step in steps if step.get("tokens")]
+    if not usages:
+        return AIMessage(content=content, response_metadata=metadata)
+
+    def total(field: str) -> int:
+        return sum(usage.get(field) or 0 for usage in usages)
+
+    def cache(field: str) -> int:
+        return sum((usage.get("cache") or {}).get(field) or 0 for usage in usages)
+
+    # OpenCode counts cached input and reasoning output apart from ``input``/``output``.
+    cached, written, reasoning = cache("read"), cache("write"), total("reasoning")
+    prompt_tokens = total("input") + cached + written
+    completion = total("output") + reasoning
+    metadata["finish_reason"] = steps[-1].get("reason")
+    metadata["list_price_usd"] = sum(step.get("cost") or 0 for step in steps)
+    metadata["token_usage"] = {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion,
+        "prompt_tokens_details": {"cached_tokens": cached, "cache_write_tokens": written},
+    }
+    return AIMessage(
+        content=content,
+        response_metadata=metadata,
+        usage_metadata={
+            "input_tokens": prompt_tokens,
+            "output_tokens": completion,
+            "total_tokens": prompt_tokens + completion,
+            "input_token_details": {"cache_read": cached, "cache_creation": written},
+            "output_token_details": {"reasoning": reasoning},
+        },
+    )
+
+
+class OpenCodeSubscriptionChatModel(_CliChatModel):
+    """A chat model backed by ``opencode run`` and the OpenCode Go subscription.
+
+    With ``attach_url`` the call goes to a running server instead of starting one. That
+    server's environment then decides which credentials are used, so start it with
+    ``python -m mind.apis.opencode_serve``.
+    """
+
+    model: str = DEFAULT_OPENCODE_MODEL
+    # None reads MIND_OPENCODE_ATTACH_URL; unset means a self-contained process per call.
+    attach_url: str | None = None
+
+    @property
+    def _llm_type(self) -> str:
+        return "opencode-subscription"
+
+    @property
+    def model_name(self) -> str:
+        return self.model
+
+    def _command(self, attach_url: str | None) -> list[str]:
+        command = [
+            find_opencode_cli(),
+            "run",
+            "--pure",
+            "--format=json",
+            f"--model={self.model}",
+            f"--agent={OPENCODE_AGENT}",
+            # A given title saves the extra model call that would write one.
+            "--title=npc-mind",
+        ]
+        if attach_url:
+            command.append(f"--attach={attach_url}")
+        return command
+
+    def _run_cli(
+        self,
+        messages: list[BaseMessage],
+        json_schema: dict | None,
+        on_start: Callable[[subprocess.Popen], None] = lambda process: None,
+    ) -> AIMessage:
+        attach_url = self.attach_url or os.environ.get(OPENCODE_ATTACH_ENV, "").strip() or None
+        if attach_url:
+            _check_opencode_server(attach_url)
+
+        # The agent's system prompt is fixed, so an attached server can serve any node. The
+        # static prefix still leads the message, where providers' prefix caches look for it.
+        system_prompt, prompt = render_prompt(messages)
+        if system_prompt != DEFAULT_SYSTEM_PROMPT:
+            prompt = f"{system_prompt}\n\n{prompt}"
+        if json_schema is not None:
+            prompt += (
+                "\n\nReply with ONLY one raw JSON value matching this JSON schema:\n"
+                + json.dumps(json_schema, separators=(",", ":"))
+            )
+        stdout, stderr, returncode = _run_process(
+            "OpenCode CLI",
+            self._command(attach_url),
+            prompt,
+            env=_opencode_environment(),
+            slots=_opencode_slots,
+            timeout=self.timeout,
+            on_start=on_start,
+        )
+        return _opencode_message(stdout, stderr, returncode, self.model)
 
 
 # ---------------------------------------------------------------------------
@@ -557,14 +849,16 @@ def choose_abundant_pool(path: Path | None = None, now: float | None = None) -> 
 
 ROUTE_CACHE_SECONDS = 60.0
 FAILURE_COOLDOWN_SECONDS = 300.0
+ROUTE_CLAUDE = "Claude subscription"
+ROUTE_OPENCODE = "OpenCode Go"
 
 
 class SupplyRoutedChatModel(BaseChatModel):
-    """Subscription while quota is abundant, OpenRouter otherwise.
+    """Claude subscription while quota is abundant, then OpenCode Go, then OpenRouter.
 
     Re-read about once a minute rather than fixed at construction, because a mind
-    outlives a quota regime. If the subscription call itself fails, that call and the next
-    few minutes go to OpenRouter.
+    outlives a quota regime. A subscription whose call fails is skipped for the next few
+    minutes, starting with that call.
     """
 
     model: str
@@ -574,7 +868,8 @@ class SupplyRoutedChatModel(BaseChatModel):
     _openrouter: BaseChatModel | None = PrivateAttr(default=None)
     _pool: ClaudePool | None = PrivateAttr(default=None)
     _checked_at: float | None = PrivateAttr(default=None)
-    _blocked_until: float = PrivateAttr(default=0.0)
+    # Route name -> when it may be tried again.
+    _blocked_until: dict[str, float] = PrivateAttr(default_factory=dict)
     _billed_model: str | None = PrivateAttr(default=None)
 
     @property
@@ -593,25 +888,34 @@ class SupplyRoutedChatModel(BaseChatModel):
 
     def _current_pool(self) -> ClaudePool | None:
         now = time.monotonic()
-        if now < self._blocked_until:
-            return None
         if self._checked_at is None or now - self._checked_at >= ROUTE_CACHE_SECONDS:
             pool = choose_abundant_pool()
             if pool != self._pool or self._checked_at is None:
-                route = f"Claude subscription {pool.id}" if pool else "OpenRouter"
+                if pool:
+                    route = f"Claude subscription {pool.id}"
+                else:
+                    route = "OpenCode Go" if opencode_fallback_enabled() else "OpenRouter"
                 logger.info(f"MIND_LLM_PROVIDER=auto: routing {self.model} to {route}")
             self._pool, self._checked_at = pool, now
         return self._pool
 
-    def _subscription(self, pool: ClaudePool) -> ClaudeSubscriptionChatModel:
-        self._billed_model = (
-            llm := ClaudeSubscriptionChatModel(
-                model=claude_model_for(self.model),
-                config_dir=pool.config_dir,
-                timeout=self.timeout,
-            )
-        ).model_name
-        return llm
+    def _subscriptions(self) -> Iterator[tuple[str, _CliChatModel]]:
+        """The subscriptions to try, in order; the caller asks for the next on a failure."""
+        now = time.monotonic()
+        if now >= self._blocked_until.get(ROUTE_CLAUDE, 0.0):
+            pool = self._current_pool()
+            if pool is not None:
+                claude = ClaudeSubscriptionChatModel(
+                    model=claude_model_for(self.model),
+                    config_dir=pool.config_dir,
+                    timeout=self.timeout,
+                )
+                self._billed_model = claude.model_name
+                yield ROUTE_CLAUDE, claude
+        if now >= self._blocked_until.get(ROUTE_OPENCODE, 0.0) and opencode_fallback_enabled():
+            opencode = OpenCodeSubscriptionChatModel(model=opencode_model(), timeout=self.timeout)
+            self._billed_model = opencode.model_name
+            yield ROUTE_OPENCODE, opencode
 
     def _paid(self) -> BaseChatModel:
         if self._openrouter is None:
@@ -619,12 +923,9 @@ class SupplyRoutedChatModel(BaseChatModel):
         self._billed_model = self.model
         return self._openrouter
 
-    def _note_failure(self, pool: ClaudePool, error: Exception) -> None:
-        self._blocked_until = time.monotonic() + FAILURE_COOLDOWN_SECONDS
-        logger.warning(
-            f"Claude subscription {pool.id} failed; using OpenRouter for the next "
-            f"{FAILURE_COOLDOWN_SECONDS:g} s: {error}"
-        )
+    def _note_failure(self, route: str, error: Exception) -> None:
+        self._blocked_until[route] = time.monotonic() + FAILURE_COOLDOWN_SECONDS
+        logger.warning(f"{route} failed; skipping it for {FAILURE_COOLDOWN_SECONDS:g} s: {error}")
 
     def _generate(
         self,
@@ -633,12 +934,11 @@ class SupplyRoutedChatModel(BaseChatModel):
         run_manager: CallbackManagerForLLMRun | None = None,
         **kwargs: Any,
     ) -> ChatResult:
-        pool = self._current_pool()
-        if pool is not None:
+        for route, llm in self._subscriptions():
             try:
-                return self._subscription(pool)._generate(messages, stop)
+                return llm._generate(messages, stop)
             except (SubscriptionLLMError, TimeoutError) as error:
-                self._note_failure(pool, error)
+                self._note_failure(route, error)
         return self._paid()._generate(messages, stop, **kwargs)
 
     async def _agenerate(
@@ -648,12 +948,11 @@ class SupplyRoutedChatModel(BaseChatModel):
         run_manager: Any = None,
         **kwargs: Any,
     ) -> ChatResult:
-        pool = self._current_pool()
-        if pool is not None:
+        for route, llm in self._subscriptions():
             try:
-                return await self._subscription(pool)._agenerate(messages, stop)
+                return await llm._agenerate(messages, stop)
             except (SubscriptionLLMError, TimeoutError) as error:
-                self._note_failure(pool, error)
+                self._note_failure(route, error)
         return await self._paid()._agenerate(messages, stop, **kwargs)
 
     def with_structured_output(self, schema: dict | type, **kwargs: Any) -> Runnable:
@@ -664,26 +963,19 @@ class SupplyRoutedChatModel(BaseChatModel):
         """
 
         def invoke(value: Any) -> Any:
-            pool = self._current_pool()
-            if pool is not None:
+            for route, llm in self._subscriptions():
                 try:
-                    return (
-                        self._subscription(pool)
-                        .with_structured_output(schema, **kwargs)
-                        .invoke(value)
-                    )
+                    return llm.with_structured_output(schema, **kwargs).invoke(value)
                 except (SubscriptionLLMError, TimeoutError) as error:
-                    self._note_failure(pool, error)
+                    self._note_failure(route, error)
             return self._paid().with_structured_output(schema, **kwargs).invoke(value)
 
         async def ainvoke(value: Any) -> Any:
-            pool = self._current_pool()
-            if pool is not None:
+            for route, llm in self._subscriptions():
                 try:
-                    llm = self._subscription(pool).with_structured_output(schema, **kwargs)
-                    return await llm.ainvoke(value)
+                    return await llm.with_structured_output(schema, **kwargs).ainvoke(value)
                 except (SubscriptionLLMError, TimeoutError) as error:
-                    self._note_failure(pool, error)
+                    self._note_failure(route, error)
             return await self._paid().with_structured_output(schema, **kwargs).ainvoke(value)
 
         return RunnableLambda(invoke, afunc=ainvoke)

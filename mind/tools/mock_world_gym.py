@@ -15,6 +15,7 @@ remark catalogue come from ``tests/fixtures``):
     PYTHONPATH=$PWD MIND_LLM_PROVIDER=claude_subscription \\
         uv run --frozen python tools/mock_world_gym.py --out runs/gym
     PYTHONPATH=$PWD uv run --frozen python tools/mock_world_gym.py --replay runs/gym/run.json
+    PYTHONPATH=$PWD uv run --frozen python tools/mock_world_gym.py --compare runs/*/run.json
 
 ``--dry-run`` answers with a scripted model and spends nothing. The provider comes from
 ``MIND_LLM_PROVIDER``; a live run under ``openrouter`` costs money and so needs
@@ -43,7 +44,7 @@ from unittest.mock import patch
 
 from langchain_core.messages import AIMessage
 
-from mind.apis.langchain_llm import PROVIDER_CLAUDE_SUBSCRIPTION, get_llm, llm_provider
+from mind.apis.langchain_llm import SUBSCRIPTION_PROVIDERS, get_llm, llm_provider
 from mind.cognitive_architecture.nodes.memory_query.node import MemoryQueryNode
 from mind.cognitive_architecture.nodes.reflection.node import ReflectionNode
 from mind.cognitive_architecture.observations import MindEvent, MindEventType
@@ -1433,6 +1434,7 @@ def summarise(records: list[dict]) -> dict:
         "retry_rate": retried / len(steps),
         "cycles_errored": sum(bool(step.error) for step in steps),
         "model_calls": sum(step.calls for step in steps),
+        "invalid_replies": sum(len(m) for step in steps for m in step.failures.values()),
         "total_tokens": sum(step.tokens for step in steps),
         "cached_tokens": sum(step.cached_tokens for step in steps),
         "tokens_per_cycle": statistics.mean(s.tokens for s in metered) if metered else 0,
@@ -1511,6 +1513,47 @@ def render_report(payload: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
+def render_comparison(payloads: list[dict]) -> str:
+    """One row per saved run, then the rubric arc by arc.
+
+    An errored cycle has no action, so it counts against a model on its own: a model that
+    never answers would otherwise show a perfect retry rate.
+    """
+    lines = [
+        "| Model | Cycles (errored) | Valid replies | Retry rate | Median s | Max s "
+        "| Tokens/cycle | Rubric |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
+    for payload in payloads:
+        summary = summarise(payload["records"])
+        calls = summary["model_calls"]
+        valid = f"{1 - summary['invalid_replies'] / calls:.1%}" if calls else "n/a"
+        lines.append(
+            f"| {payload['model']} | {summary['cycles']} ({summary['cycles_errored']}) "
+            f"| {valid} | {summary['retry_rate']:.1%} "
+            f"| {summary['median_seconds']:.1f} | {summary['max_seconds']:.1f} "
+            f"| {summary['tokens_per_cycle']:,.0f} "
+            f"| {summary['rubric_passed']} / {summary['rubric_total']} |"
+        )
+    lines += [
+        "",
+        "| Arc | " + " | ".join(payload["model"] for payload in payloads) + " |",
+        "|---" * (len(payloads) + 1) + "|",
+    ]
+    for arc in ARCS:
+        cells = []
+        for payload in payloads:
+            checks = [
+                passed
+                for record in payload["records"]
+                if record["arc"] == arc.id
+                for passed in score(record).values()
+            ]
+            cells.append(f"{sum(checks)} / {len(checks)}" if checks else "not run")
+        lines.append(f"| {arc.title} | " + " | ".join(cells) + " |")
+    return "\n".join(lines) + "\n"
+
+
 def _git(*args: str) -> str:
     try:
         return subprocess.run(
@@ -1528,15 +1571,20 @@ def main() -> int:
     parser.add_argument("--allow-paid", action="store_true", help="permit OpenRouter spend")
     parser.add_argument("--out", type=Path, help="directory for run.json and report.md")
     parser.add_argument("--replay", type=Path, help="re-score a saved run.json")
+    parser.add_argument("--compare", type=Path, nargs="+", help="tabulate saved run.json files")
     args = parser.parse_args()
     logging.getLogger("mind").setLevel(logging.WARNING)
 
+    if args.compare:
+        sys.stdout.reconfigure(encoding="utf-8")
+        print(render_comparison([json.loads(p.read_text(encoding="utf-8")) for p in args.compare]))
+        return 0
     if args.replay:
         payload = json.loads(args.replay.read_text(encoding="utf-8"))
         payload["summary"] = summarise(payload["records"])
     else:
         provider = "scripted" if args.dry_run else llm_provider()
-        if provider not in ("scripted", PROVIDER_CLAUDE_SUBSCRIPTION) and not args.allow_paid:
+        if provider not in ("scripted", *SUBSCRIPTION_PROVIDERS) and not args.allow_paid:
             parser.error(f"MIND_LLM_PROVIDER={provider} can spend money; pass --allow-paid")
         model = "scripted"
         if not args.dry_run:

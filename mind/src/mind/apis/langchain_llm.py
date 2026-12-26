@@ -1,4 +1,4 @@
-"""LangChain LLM factory: OpenRouter by default, a Claude subscription on request"""
+"""LangChain LLM factory: OpenRouter by default, a flat-rate subscription on request"""
 
 import os
 
@@ -52,8 +52,11 @@ def supports_cache_control(model: str) -> bool:
 LLM_PROVIDER_ENV = "MIND_LLM_PROVIDER"
 PROVIDER_OPENROUTER = "openrouter"
 PROVIDER_CLAUDE_SUBSCRIPTION = "claude_subscription"
+PROVIDER_OPENCODE = "opencode"
 PROVIDER_AUTO = "auto"
-LLM_PROVIDERS = (PROVIDER_OPENROUTER, PROVIDER_CLAUDE_SUBSCRIPTION, PROVIDER_AUTO)
+# Providers that can only ever spend a flat-rate subscription.
+SUBSCRIPTION_PROVIDERS = (PROVIDER_CLAUDE_SUBSCRIPTION, PROVIDER_OPENCODE)
+LLM_PROVIDERS = (PROVIDER_OPENROUTER, *SUBSCRIPTION_PROVIDERS, PROVIDER_AUTO)
 
 
 def llm_provider() -> str:
@@ -71,13 +74,15 @@ def get_llm(model: str, temperature: float = 0) -> BaseChatModel:
 
     ``openrouter`` (default) pays per token. ``claude_subscription`` runs on the Claude
     subscription signed in under ``CLAUDE_CONFIG_DIR`` and needs no OpenRouter key.
-    ``auto`` uses the subscription while its quota is abundant and OpenRouter otherwise.
+    ``opencode`` does the same on the OpenCode Go subscription. ``auto`` uses the Claude
+    subscription while its quota is abundant, then OpenCode Go if available, then OpenRouter.
 
     Args:
         model: Model identifier (use LangChainModel constants). The subscription maps it
-            to a Claude model; see ``subscription_llm.claude_model_for``.
+            to a Claude model; see ``subscription_llm.claude_model_for``. ``opencode``
+            ignores it and runs ``MIND_OPENCODE_MODEL``.
         temperature: Sampling temperature (0.0 to 1.0), default 0 for deterministic
-            output. OpenRouter only: the Claude CLI has no such control.
+            output. OpenRouter only: the subscription CLIs have no such control.
 
     Returns:
         A chat model bounded by LLM_REQUEST_TIMEOUT_SECONDS with client-level retry
@@ -95,13 +100,19 @@ def get_llm(model: str, temperature: float = 0) -> BaseChatModel:
 
     from mind.apis.subscription_llm import (
         ClaudeSubscriptionChatModel,
+        OpenCodeSubscriptionChatModel,
         SupplyRoutedChatModel,
         claude_model_for,
+        opencode_model,
     )
 
     if provider == PROVIDER_CLAUDE_SUBSCRIPTION:
         return ClaudeSubscriptionChatModel(
             model=claude_model_for(model), timeout=LLM_REQUEST_TIMEOUT_SECONDS
+        )
+    if provider == PROVIDER_OPENCODE:
+        return OpenCodeSubscriptionChatModel(
+            model=opencode_model(), timeout=LLM_REQUEST_TIMEOUT_SECONDS
         )
     return SupplyRoutedChatModel(
         model=model,

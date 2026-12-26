@@ -1,7 +1,7 @@
-"""The Claude-subscription provider and MIND_LLM_PROVIDER switching.
+"""The subscription providers and MIND_LLM_PROVIDER switching.
 
-No test needs a credential or the real CLI: a small Python script stands in for
-``claude``, so the real subprocess, stdin, environment and JSON handling all run.
+No test needs a credential or a real CLI: small Python scripts stand in for ``claude``
+and ``opencode``, so the real subprocess, stdin, environment and JSON handling all run.
 """
 
 import asyncio
@@ -9,8 +9,11 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 from datetime import UTC, datetime
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
@@ -27,7 +30,10 @@ from mind.apis import subscription_llm
 from mind.apis.langchain_llm import LLM_REQUEST_TIMEOUT_SECONDS, get_llm, supports_cache_control
 from mind.apis.subscription_llm import (
     CLAUDE_POOLS,
+    DEFAULT_OPENCODE_MODEL,
+    OPENCODE_AGENT,
     ClaudeSubscriptionChatModel,
+    OpenCodeSubscriptionChatModel,
     SubscriptionLLMError,
     SupplyRoutedChatModel,
     choose_abundant_pool,
@@ -109,8 +115,15 @@ def clean_environment(monkeypatch):
         "MIND_QUOTA_PATH",
         "CLAUDE_CONFIG_DIR",
         "CLAUDE_CODE_OAUTH_TOKEN",
+        "MIND_OPENCODE_MODEL",
+        "MIND_OPENCODE_CLI",
+        "MIND_OPENCODE_ATTACH_URL",
+        "OPENCODE_SERVER_PASSWORD",
+        "OPENCODE_SERVER_USERNAME",
     ):
         monkeypatch.delenv(name, raising=False)
+    # Whether this machine has OpenCode installed must not decide a routing test.
+    monkeypatch.setenv("MIND_OPENCODE_FALLBACK", "0")
 
 
 @pytest.fixture
@@ -307,6 +320,297 @@ async def test_a_pipeline_node_runs_on_the_subscription_unchanged(cli):
     assert usage.cache_reporting is True
 
 
+# --- OpenCode Go -----------------------------------------------------------------------
+
+FAKE_OPENCODE = """
+import json, os, sys, time
+here = os.path.dirname(os.path.abspath(__file__))
+with open(os.path.join(here, "opencode_reply.json"), encoding="utf-8") as handle:
+    reply = json.load(handle)
+record = {
+    "args": sys.argv[1:],
+    "stdin": sys.stdin.buffer.read().decode("utf-8"),
+    "env": dict(os.environ),
+}
+with open(os.path.join(here, "opencode_call.json"), "w", encoding="utf-8") as handle:
+    json.dump(record, handle)
+time.sleep(reply["sleep"])
+with open(os.path.join(here, "opencode_finished"), "w") as handle:
+    handle.write("yes")
+sys.stdout.buffer.write(reply["stdout"].encode("utf-8"))
+sys.stderr.write(reply["stderr"])
+sys.exit(reply["code"])
+"""
+
+
+def opencode_events(*texts: str) -> list[dict]:
+    """The events opencode 1.18.29 printed for one completion, ids shortened."""
+    ids = {"messageID": "msg_1", "sessionID": "ses_1"}
+    tokens = {
+        "total": 107,
+        "input": 40,
+        "output": 4,
+        "reasoning": 3,
+        "cache": {"write": 0, "read": 60},
+    }
+    parts = [
+        ("step_start", {"type": "step-start"}),
+        *(("text", {"type": "text", "text": text}) for text in texts),
+        ("step_finish", {"type": "step-finish", "reason": "stop", "tokens": tokens, "cost": 0}),
+    ]
+    return [
+        {"type": kind, "timestamp": 1, "sessionID": "ses_1", "part": {"id": "prt_1", **ids, **part}}
+        for kind, part in parts
+    ]
+
+
+# Captured from the live service, response headers dropped.
+OPENCODE_401 = {
+    "type": "error",
+    "timestamp": 1,
+    "sessionID": "ses_1",
+    "error": {
+        "name": "APIError",
+        "data": {"message": "Invalid credential", "statusCode": 401, "isRetryable": False},
+    },
+}
+
+
+class FakeOpenCode:
+    def __init__(self, directory: Path):
+        self.directory = directory
+        (directory / "fake_opencode.py").write_text(FAKE_OPENCODE, encoding="utf-8")
+
+    def replies(self, *texts, sleep=0.0):
+        self.emits(*opencode_events(*texts), sleep=sleep)
+
+    def emits(self, *events, sleep=0.0, code=0, stderr=""):
+        stdout = "".join(json.dumps(event, ensure_ascii=False) + "\n" for event in events)
+        reply = {"stdout": stdout, "sleep": sleep, "code": code, "stderr": stderr}
+        (self.directory / "opencode_reply.json").write_text(json.dumps(reply), encoding="utf-8")
+
+    @property
+    def call(self) -> dict:
+        return json.loads((self.directory / "opencode_call.json").read_text(encoding="utf-8"))
+
+    @property
+    def was_called(self) -> bool:
+        return (self.directory / "opencode_call.json").exists()
+
+    @property
+    def finished(self) -> bool:
+        return (self.directory / "opencode_finished").exists()
+
+
+@pytest.fixture
+def opencode(tmp_path, monkeypatch):
+    fake = FakeOpenCode(tmp_path)
+    fake.replies("ok")
+    real_command = OpenCodeSubscriptionChatModel._command
+
+    def command(self, attach_url):
+        return [
+            sys.executable,
+            str(tmp_path / "fake_opencode.py"),
+            *real_command(self, attach_url)[1:],
+        ]
+
+    monkeypatch.setenv("MIND_OPENCODE_CLI", "opencode")
+    monkeypatch.setattr(OpenCodeSubscriptionChatModel, "_command", command)
+    return fake
+
+
+@pytest.fixture
+def opencode_server(monkeypatch):
+    """A server answering ``GET /agent`` with ``agents``; records the requests it saw."""
+
+    class Server(HTTPServer):
+        agents = [{"name": "build"}, {"name": OPENCODE_AGENT}]
+        seen: list = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.server.seen.append((self.path, self.headers.get("Authorization")))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps(self.server.agents).encode())
+
+        def log_message(self, *args):
+            pass
+
+    monkeypatch.setattr(subscription_llm, "_checked_servers", set())
+    server = Server(("127.0.0.1", 0), Handler)
+    server.seen = []
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setenv("MIND_OPENCODE_ATTACH_URL", f"http://127.0.0.1:{server.server_port}")
+    yield server
+    server.shutdown()
+    server.server_close()
+
+
+class TestOpenCodeCall:
+    def test_reply_and_usage_reach_the_message(self, opencode):
+        opencode.replies("hello ", "\u00e9")
+
+        message = OpenCodeSubscriptionChatModel().invoke("say \u00fc")
+
+        assert message.content == "hello \u00e9"
+        assert opencode.call["stdin"] == "say \u00fc"
+        # OpenCode reports cached input and reasoning output outside input/output.
+        assert message.usage_metadata["input_tokens"] == 100
+        assert message.usage_metadata["output_tokens"] == 7
+        assert message.usage_metadata["total_tokens"] == 107
+        details = message.response_metadata["token_usage"]["prompt_tokens_details"]
+        assert details == {"cached_tokens": 60, "cache_write_tokens": 0}
+
+    def test_usage_is_summed_over_steps(self, opencode):
+        opencode.emits(*opencode_events("a"), *opencode_events("b"))
+        message = OpenCodeSubscriptionChatModel().invoke("hi")
+        assert message.content == "ab"
+        assert message.usage_metadata["total_tokens"] == 214
+
+    def test_a_reply_without_usage_is_not_reported_as_free(self, opencode):
+        opencode.emits(opencode_events("a")[1])
+        assert OpenCodeSubscriptionChatModel().invoke("hi").usage_metadata is None
+
+    def test_the_call_uses_our_tool_free_agent(self, opencode):
+        OpenCodeSubscriptionChatModel(model="opencode-go/glm-5.4").invoke("hi")
+
+        args = opencode.call["args"]
+        assert args[:3] == ["run", "--pure", "--format=json"]
+        assert "--model=opencode-go/glm-5.4" in args
+        assert f"--agent={OPENCODE_AGENT}" in args
+        assert not any(arg.startswith("--attach") for arg in args)
+        config = json.loads(opencode.call["env"]["OPENCODE_CONFIG_CONTENT"])
+        assert config["agent"][OPENCODE_AGENT]["permission"] == {"*": "deny"}
+
+    def test_paid_keys_never_reach_the_cli(self, opencode, monkeypatch):
+        paid = {"OPENROUTER_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "MISTRAL_API_KEY"}
+        for name in paid | {"ANTHROPIC_AUTH_TOKEN"}:
+            monkeypatch.setenv(name, "sk-secret")
+        monkeypatch.setenv("OPENCODE_API_KEY", "the-subscription")
+
+        OpenCodeSubscriptionChatModel().invoke("hi")
+
+        inherited = {name.upper() for name in opencode.call["env"]}
+        assert not inherited & (paid | {"ANTHROPIC_AUTH_TOKEN"})
+        assert opencode.call["env"]["OPENCODE_API_KEY"] == "the-subscription"
+
+    def test_the_operators_instructions_and_history_stay_out(self, opencode, monkeypatch):
+        monkeypatch.setenv("PWD", str(Path(__file__).parent))
+        OpenCodeSubscriptionChatModel().invoke("hi")
+        assert opencode.call["env"]["OPENCODE_DISABLE_CLAUDE_CODE"] == "1"
+        assert opencode.call["env"]["OPENCODE_DB"] == ":memory:"
+        # OpenCode reads PWD, not the working directory, to find a project's instructions.
+        assert opencode.call["env"]["PWD"] == tempfile.gettempdir()
+
+    def test_a_rejected_key_says_how_to_fix_it(self, opencode):
+        opencode.emits(OPENCODE_401, code=1)
+        with pytest.raises(SubscriptionLLMError, match=r"Invalid credential \(HTTP 401\).*login"):
+            OpenCodeSubscriptionChatModel().invoke("hi")
+
+    @pytest.mark.parametrize("code", [0, 1])
+    def test_no_reply_is_an_error_whatever_the_exit_code(self, opencode, code):
+        opencode.emits(code=code, stderr="Session not found")
+        with pytest.raises(SubscriptionLLMError, match=f"exited {code}: Session not found"):
+            OpenCodeSubscriptionChatModel().invoke("hi")
+
+    def test_a_call_past_its_timeout_is_killed(self, opencode):
+        opencode.replies("late", sleep=30)
+        started = time.monotonic()
+        with pytest.raises(TimeoutError, match="OpenCode"):
+            OpenCodeSubscriptionChatModel(timeout=1.0).invoke("hi")
+        assert time.monotonic() - started < 15
+        assert not opencode.finished
+
+    async def test_cancelling_a_decision_kills_its_call(self, opencode):
+        opencode.replies("late", sleep=3)
+        task = asyncio.create_task(OpenCodeSubscriptionChatModel().ainvoke("hi"))
+        while not opencode.was_called:
+            await asyncio.sleep(0.05)
+
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        await asyncio.sleep(3.5)
+        assert not opencode.finished
+
+    def test_a_call_waits_for_a_free_slot(self, opencode, monkeypatch):
+        slots = threading.BoundedSemaphore(1)
+        monkeypatch.setattr(subscription_llm, "_opencode_slots", slots)
+        with slots, pytest.raises(TimeoutError, match="slot"):
+            OpenCodeSubscriptionChatModel(timeout=0.2).invoke("hi")
+        assert not opencode.was_called
+
+        OpenCodeSubscriptionChatModel().invoke("hi")
+        assert slots.acquire(blocking=False), "the slot was given back"
+
+
+class TestOpenCodeAttach:
+    def test_a_warm_server_is_used_and_checked_once(self, opencode, opencode_server):
+        llm = OpenCodeSubscriptionChatModel()
+        llm.invoke("hi")
+        llm.invoke("hi")
+
+        url = f"http://127.0.0.1:{opencode_server.server_port}"
+        assert f"--attach={url}" in opencode.call["args"]
+        assert opencode_server.seen == [("/agent", None)]
+
+    def test_a_server_without_our_agent_is_refused(self, opencode, opencode_server):
+        """OpenCode itself would fall back to its coding agent, with file and shell tools."""
+        opencode_server.agents = [{"name": "build"}]
+        with pytest.raises(SubscriptionLLMError, match="opencode_serve"):
+            OpenCodeSubscriptionChatModel().invoke("hi")
+        assert not opencode.was_called
+
+    def test_a_password_is_presented(self, opencode, opencode_server, monkeypatch):
+        monkeypatch.setenv("OPENCODE_SERVER_PASSWORD", "pw")
+        OpenCodeSubscriptionChatModel().invoke("hi")
+        assert opencode_server.seen == [("/agent", "Basic b3BlbmNvZGU6cHc=")]
+
+    def test_a_server_that_is_down_is_a_subscription_failure(self, opencode, opencode_server):
+        opencode_server.shutdown()
+        opencode_server.server_close()
+        with pytest.raises(SubscriptionLLMError, match="No usable OpenCode server"):
+            OpenCodeSubscriptionChatModel().invoke("hi")
+
+
+class TestOpenCodeStructuredOutput:
+    async def test_the_schema_is_asked_for_and_the_reply_parsed(self, opencode):
+        opencode.replies('```json\n{"queries": ["bread"]}\n```')
+        llm = OpenCodeSubscriptionChatModel().with_structured_output(Queries)
+
+        assert await llm.ainvoke("three queries") == Queries(queries=["bread"])
+        prompt = opencode.call["stdin"]
+        assert prompt.startswith("three queries")
+        assert json.dumps(Queries.model_json_schema(), separators=(",", ":")) in prompt
+
+    def test_a_reply_that_breaks_the_schema_raises(self, opencode):
+        opencode.replies('{"queries": 7}')
+        with pytest.raises(ValidationError):
+            OpenCodeSubscriptionChatModel().with_structured_output(Queries).invoke("hi")
+
+
+async def test_a_pipeline_node_runs_on_opencode_unchanged(opencode):
+    opencode.replies('{"queries": ["bread"]}')
+    prefix = "RULES " * 1000
+    node = LLMNode(
+        OpenCodeSubscriptionChatModel(),
+        PromptTemplate.from_template("state: {state_text}"),
+        output_model=Queries,
+        static_prefix=prefix,
+        cache_control=True,
+    )
+    state = PipelineState(observation=Observation(entity_id="npc", current_simulation_time=1))
+
+    assert await node.call_llm(state, state_text="hungry") == Queries(queries=["bread"])
+    assert opencode.call["stdin"] == f"{prefix}state: hungry"
+    usage = state.tokens_used[node.step_name]
+    assert (usage.total_tokens, usage.cached_prompt_tokens) == (107, 60)
+    assert usage.cache_reporting is True
+
+
 # --- quota regime ----------------------------------------------------------------------
 
 NOW = datetime(2026, 12, 25, 15, 0, tzinfo=UTC).timestamp()
@@ -441,6 +745,24 @@ class TestProviderSwitch:
         assert llm.timeout == LLM_REQUEST_TIMEOUT_SECONDS
         assert supports_cache_control(llm.model_name)
 
+    def test_opencode(self, monkeypatch):
+        monkeypatch.setenv("MIND_LLM_PROVIDER", "opencode")
+        llm = get_llm(constants.SONNET)
+        assert isinstance(llm, OpenCodeSubscriptionChatModel)
+        assert llm.model_name == llm.billed_model == DEFAULT_OPENCODE_MODEL
+        assert llm.timeout == LLM_REQUEST_TIMEOUT_SECONDS
+
+        monkeypatch.setenv("MIND_OPENCODE_MODEL", "opencode-go/glm-5.4")
+        assert get_llm(constants.SONNET).model_name == "opencode-go/glm-5.4"
+
+    @pytest.mark.parametrize("model", ["glm-5.4", "opencode/glm-5.4", "openai/x", "opencode-go/"])
+    def test_a_model_outside_the_go_plan_is_refused(self, monkeypatch, model):
+        """Every other OpenCode provider bills per token."""
+        monkeypatch.setenv("MIND_LLM_PROVIDER", "opencode")
+        monkeypatch.setenv("MIND_OPENCODE_MODEL", model)
+        with pytest.raises(ValueError, match="opencode-go/<model>"):
+            get_llm(constants.SONNET)
+
     def test_an_unknown_provider_is_refused(self, monkeypatch):
         monkeypatch.setenv("MIND_LLM_PROVIDER", "claude")
         with pytest.raises(ValueError, match="claude_subscription"):
@@ -558,3 +880,59 @@ class TestAutoRouting:
         cli.replies("limit reached", is_error=True, code=1)
         assert await ask() == ["paid"]
         assert paid.calls == 2
+
+    async def test_opencode_serves_calls_before_openrouter_does(
+        self, router, paid, quota, cli, opencode, monkeypatch
+    ):
+        monkeypatch.setenv("MIND_OPENCODE_FALLBACK", "1")
+        opencode.replies("go")
+
+        assert (await router.ainvoke("hi")).content == "go"
+        assert router.invoke("hi").content == "go"
+        assert router.billed_model == DEFAULT_OPENCODE_MODEL
+        assert paid.calls == 0
+        assert not cli.was_called
+
+    async def test_claude_headroom_is_spent_before_opencode(
+        self, router, paid, quota, cli, opencode, monkeypatch
+    ):
+        monkeypatch.setenv("MIND_OPENCODE_FALLBACK", "1")
+        quota(c1=reading(1.0, 40, now=time.time()))
+        cli.replies("free")
+
+        assert (await router.ainvoke("hi")).content == "free"
+        assert not opencode.was_called
+
+    async def test_each_failing_subscription_hands_over_to_the_next(
+        self, router, paid, quota, cli, opencode, monkeypatch
+    ):
+        monkeypatch.setenv("MIND_OPENCODE_FALLBACK", "1")
+        quota(c1=reading(1.0, 40, now=time.time()))
+        cli.replies("limit reached", is_error=True, code=1)
+        opencode.replies("go")
+        assert (await router.ainvoke("hi")).content == "go"
+
+        opencode.emits(OPENCODE_401, code=1)
+        assert (await router.ainvoke("hi")).content == "paid"
+        assert router.billed_model == constants.GEMINI_FLASH_LITE
+
+        opencode.replies("go")
+        assert (await router.ainvoke("hi")).content == "paid", "both are cooling down"
+
+    async def test_a_structured_chain_uses_opencode_too(
+        self, router, paid, quota, cli, opencode, monkeypatch
+    ):
+        monkeypatch.setenv("MIND_OPENCODE_FALLBACK", "1")
+        opencode.replies('{"queries": ["go"]}')
+        chain = router.with_structured_output(Queries)
+        assert (await chain.ainvoke("hi")).queries == ["go"]
+        assert chain.invoke("hi").queries == ["go"]
+        assert paid.calls == 0
+
+    def test_unset_the_fallback_depends_on_an_installed_cli(self, monkeypatch, tmp_path):
+        monkeypatch.delenv("MIND_OPENCODE_FALLBACK")
+        monkeypatch.setenv("PATH", str(tmp_path))
+        monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+        assert not subscription_llm.opencode_fallback_enabled()
+        monkeypatch.setenv("MIND_OPENCODE_CLI", "opencode")
+        assert subscription_llm.opencode_fallback_enabled()

@@ -50,7 +50,8 @@ src/mind/
 │   └── main.py                      # Server entry point
 ├── apis/                            # LLM integration
 │   ├── langchain_llm.py             # get_llm(): provider switch (MIND_LLM_PROVIDER)
-│   ├── subscription_llm.py          # Claude subscription via headless `claude -p`
+│   ├── subscription_llm.py          # Claude (`claude -p`) and OpenCode Go (`opencode run`)
+│   ├── opencode_serve.py            # Warm server for MIND_OPENCODE_ATTACH_URL
 │   ├── llm_client.py                # Direct OpenAI client
 │   └── messages.py                  # Message utilities
 └── prompts/                         # Legacy prompt templates (archived)
@@ -103,6 +104,8 @@ PYTHONPATH=$PWD uv run --frozen python tools/mock_world_gym.py --dry-run
 PYTHONPATH=$PWD MIND_LLM_PROVIDER=claude_subscription uv run --frozen \
   python tools/mock_world_gym.py --out /tmp/gym          # run.json + report.md
 PYTHONPATH=$PWD uv run --frozen python tools/mock_world_gym.py --replay /tmp/gym/run.json
+# Several models: one --out per run (MIND_LLM_PROVIDER=opencode MIND_OPENCODE_MODEL=...), then
+PYTHONPATH=$PWD uv run --frozen python tools/mock_world_gym.py --compare /tmp/arena/*/run.json
 ```
 
 "Replies repaired without a retry" counts replies a node's `prepare_output` reshaped.

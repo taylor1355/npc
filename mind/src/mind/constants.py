@@ -29,6 +29,9 @@ CACHE_CONTROL_MODELS = frozenset({SONNET, GEMINI_FLASH, GEMINI_FLASH_LITE})
 # this prefix accepts one.
 SUBSCRIPTION_MODEL_PREFIX = "claude-subscription/"
 
+# OpenCode's provider id for its flat-rate Go plan. Its other providers bill per token.
+OPENCODE_MODEL_PREFIX = "opencode-go/"
+
 # Prefix length (characters) below which requesting a breakpoint is pointless:
 # every relevant provider minimum is >= 1,024 tokens, roughly 4 KB of text.
 MIN_CACHEABLE_PREFIX_CHARS = 4 * 1024

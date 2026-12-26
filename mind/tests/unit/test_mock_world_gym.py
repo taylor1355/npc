@@ -9,6 +9,7 @@ from tools.mock_world_gym import (
     ARCS,
     ScriptedModel,
     counting_repairs,
+    render_comparison,
     run_arcs,
     score,
     summarise,
@@ -66,3 +67,30 @@ def test_a_lost_decision_counts_as_retried(played):
     records[0]["runs"][0]["steps"][0]["error"] = "Action validation failed"
 
     assert summarise(records)["cycles_retried"] == 1
+
+
+def test_a_comparison_counts_invalid_replies_and_lost_decisions(played):
+    records = copy.deepcopy(played[0])
+    steps = records[0]["runs"][0]["steps"]
+    steps[0]["error"] = "Action validation failed"
+    steps[1]["failures"] = {"reflection": ["bad", "worse"]}
+    # Give the run ten calls in all, two of them invalid.
+    for record in records:
+        for run in record["runs"]:
+            for step in run["steps"]:
+                step["calls"] = 0
+    steps[2]["calls"] = 10
+
+    table = render_comparison(
+        [
+            {"model": "good", "records": played[0]},
+            {"model": "bad", "records": records},
+            {"model": "partial", "records": records[1:]},
+        ]
+    )
+
+    cycles = summarise(records)["cycles"]
+    assert f"| good | {cycles} (0) |" in table
+    assert f"| bad | {cycles} (1) | 80.0% |" in table
+    first_arc = next(line for line in table.splitlines() if line.startswith(f"| {ARCS[0].title}"))
+    assert first_arc.endswith("| not run |")
