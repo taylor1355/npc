@@ -438,7 +438,7 @@ def opencode_server(monkeypatch):
         def log_message(self, *args):
             pass
 
-    monkeypatch.setattr(subscription_llm, "_checked_servers", set())
+    monkeypatch.setattr(subscription_llm, "_checked_servers", {})
     server = Server(("127.0.0.1", 0), Handler)
     server.seen = []
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -506,8 +506,19 @@ class TestOpenCodeCall:
 
     def test_a_rejected_key_says_how_to_fix_it(self, opencode):
         opencode.emits(OPENCODE_401, code=1)
-        with pytest.raises(SubscriptionLLMError, match=r"Invalid credential \(HTTP 401\).*login"):
+        with pytest.raises(
+            SubscriptionLLMError, match=r"Invalid credential \(HTTP 401\).*login"
+        ) as exc:
             OpenCodeSubscriptionChatModel().invoke("hi")
+        assert exc.value.auth_failed is True
+
+    def test_an_unexpected_agent_in_event_stream_is_refused(self, opencode):
+        events = opencode_events("ok")
+        events[0]["agent"] = "build"
+        opencode.emits(*events)
+        with pytest.raises(SubscriptionLLMError, match="unexpected agent 'build'") as exc:
+            OpenCodeSubscriptionChatModel().invoke("hi")
+        assert exc.value.auth_failed is False
 
     @pytest.mark.parametrize("code", [0, 1])
     def test_no_reply_is_an_error_whatever_the_exit_code(self, opencode, code):
@@ -574,6 +585,51 @@ class TestOpenCodeAttach:
         opencode_server.server_close()
         with pytest.raises(SubscriptionLLMError, match="No usable OpenCode server"):
             OpenCodeSubscriptionChatModel().invoke("hi")
+
+    def test_server_check_cache_expires_after_ttl(self, opencode, opencode_server, monkeypatch):
+        now = 100.0
+        monkeypatch.setattr(subscription_llm.time, "monotonic", lambda: now)
+        llm = OpenCodeSubscriptionChatModel()
+        llm.invoke("hi")
+        assert len(opencode_server.seen) == 1
+
+        now += subscription_llm._SERVER_CHECK_TTL_SECONDS + 1.0
+        opencode_server.agents = [{"name": "build"}]
+        with pytest.raises(SubscriptionLLMError, match="opencode_serve"):
+            llm.invoke("hi")
+        assert len(opencode_server.seen) == 2
+
+    def test_a_failed_call_evicts_the_server_from_the_check_cache(self, opencode, opencode_server):
+        llm = OpenCodeSubscriptionChatModel()
+        llm.invoke("hi")
+        assert len(opencode_server.seen) == 1
+
+        opencode.emits(code=1, stderr="server restarted")
+        with pytest.raises(SubscriptionLLMError):
+            llm.invoke("hi")
+
+        opencode_server.agents = [{"name": "build"}]
+        opencode.replies("ok")
+        with pytest.raises(SubscriptionLLMError, match="opencode_serve"):
+            llm.invoke("hi")
+        assert len(opencode_server.seen) == 2
+
+    async def test_agenerate_checks_attach_server_off_the_event_loop_thread(
+        self, opencode, opencode_server, monkeypatch
+    ):
+        loop_thread_id = threading.get_ident()
+        check_thread_ids: list[int] = []
+        real_check = subscription_llm._check_opencode_server
+
+        def spy_check(url: str) -> None:
+            check_thread_ids.append(threading.get_ident())
+            real_check(url)
+
+        monkeypatch.setattr(subscription_llm, "_check_opencode_server", spy_check)
+        message = await OpenCodeSubscriptionChatModel().ainvoke("hi")
+        assert message.content == "ok"
+        assert len(check_thread_ids) == 1
+        assert check_thread_ids[0] != loop_thread_id
 
 
 class TestOpenCodeStructuredOutput:
@@ -936,3 +992,59 @@ class TestAutoRouting:
         assert not subscription_llm.opencode_fallback_enabled()
         monkeypatch.setenv("MIND_OPENCODE_CLI", "opencode")
         assert subscription_llm.opencode_fallback_enabled()
+
+    @pytest.mark.parametrize("mode", ["sync", "async", "structured_sync", "structured_async"])
+    async def test_unauthenticated_opencode_falls_back_and_skips_cli_on_next_call(
+        self, router, paid, quota, cli, opencode, monkeypatch, mode
+    ):
+        monkeypatch.delenv("MIND_OPENCODE_FALLBACK")
+        opencode.emits(OPENCODE_401, code=1)
+
+        if mode == "sync":
+            assert router.invoke("hi").content == "paid"
+        elif mode == "async":
+            assert (await router.ainvoke("hi")).content == "paid"
+        elif mode == "structured_sync":
+            assert router.with_structured_output(Queries).invoke("hi").queries == ["paid"]
+        else:
+            assert (await router.with_structured_output(Queries).ainvoke("hi")).queries == ["paid"]
+
+        assert opencode.was_called
+        assert router.billed_model == constants.GEMINI_FLASH_LITE
+        blocked_until = router._blocked_until[subscription_llm.ROUTE_OPENCODE]
+        remaining = blocked_until - time.monotonic()
+        assert remaining > subscription_llm.FAILURE_COOLDOWN_SECONDS
+        assert remaining <= subscription_llm.AUTH_FAILURE_COOLDOWN_SECONDS
+
+        # Remove the call marker so call 2 proves zero CLI invocations occurred.
+        (opencode.directory / "opencode_call.json").unlink()
+        opencode.replies("go")
+
+        if mode == "sync":
+            assert router.invoke("hi").content == "paid"
+        elif mode == "async":
+            assert (await router.ainvoke("hi")).content == "paid"
+        elif mode == "structured_sync":
+            assert router.with_structured_output(Queries).invoke("hi").queries == ["paid"]
+        else:
+            assert (await router.with_structured_output(Queries).ainvoke("hi")).queries == ["paid"]
+
+        assert not opencode.was_called
+        assert paid.calls == 2
+        assert router.billed_model == constants.GEMINI_FLASH_LITE
+
+    def test_current_pool_does_not_log_opencode_while_opencode_is_blocked(
+        self, router, paid, quota, cli, opencode, monkeypatch
+    ):
+        monkeypatch.setenv("MIND_OPENCODE_FALLBACK", "1")
+        monkeypatch.setattr(subscription_llm, "ROUTE_CACHE_SECONDS", 0.0)
+        messages: list[str] = []
+        monkeypatch.setattr(subscription_llm.logger, "info", lambda msg: messages.append(str(msg)))
+
+        opencode.emits(OPENCODE_401, code=1)
+        assert router.invoke("hi").content == "paid"
+
+        messages.clear()
+        router._checked_at = None
+        router._current_pool()
+        assert messages == [f"MIND_LLM_PROVIDER=auto: routing {router.model} to OpenRouter"]

@@ -76,6 +76,10 @@ _OAUTH_TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN"
 class SubscriptionLLMError(RuntimeError):
     """A subscription CLI could not produce a reply (missing, signed out, over quota, ...)."""
 
+    def __init__(self, message: str, *, auth_failed: bool = False) -> None:
+        super().__init__(message)
+        self.auth_failed = auth_failed
+
 
 # ---------------------------------------------------------------------------
 # CLI adapter
@@ -543,12 +547,22 @@ def _opencode_environment() -> dict[str, str]:
     return env
 
 
-_checked_servers: set[str] = set()
+_SERVER_CHECK_TTL_SECONDS = 30.0
+_MAX_CHECKED_SERVERS = 64
+# Server URL -> monotonic timestamp of the last successful /agent check.
+_checked_servers: dict[str, float] = {}
 
 
 def _check_opencode_server(url: str) -> None:
-    """Refuse a server without our agent: OpenCode would silently use its coding agent."""
-    if url in _checked_servers:
+    """Refuse a server without our agent: OpenCode would silently use its coding agent.
+
+    Performs synchronous ``urlopen`` I/O and is called exclusively from
+    ``OpenCodeSubscriptionChatModel._run_cli``, which ``_CliChatModel._agenerate`` runs
+    inside ``asyncio.to_thread`` so the event loop is never blocked.
+    """
+    now = time.monotonic()
+    checked_at = _checked_servers.get(url)
+    if checked_at is not None and now - checked_at < _SERVER_CHECK_TTL_SECONDS:
         return
     request = urllib.request.Request(f"{url.rstrip('/')}/agent")
     password = os.environ.get("OPENCODE_SERVER_PASSWORD")
@@ -560,13 +574,26 @@ def _check_opencode_server(url: str) -> None:
         with urllib.request.urlopen(request, timeout=5) as response:
             names = {agent["name"] for agent in json.load(response)}
     except (OSError, ValueError, KeyError, TypeError) as error:
+        _checked_servers.pop(url, None)
         raise SubscriptionLLMError(f"No usable OpenCode server at {url}: {error}") from error
     if OPENCODE_AGENT not in names:
+        _checked_servers.pop(url, None)
         raise SubscriptionLLMError(
             f"The OpenCode server at {url} has no {OPENCODE_AGENT!r} agent. Start it with "
             "`python -m mind.apis.opencode_serve`."
         )
-    _checked_servers.add(url)
+    checked_now = time.monotonic()
+    expired = [
+        cached_url
+        for cached_url, ts in _checked_servers.items()
+        if checked_now - ts >= _SERVER_CHECK_TTL_SECONDS
+    ]
+    for cached_url in expired:
+        _checked_servers.pop(cached_url, None)
+    while len(_checked_servers) >= _MAX_CHECKED_SERVERS:
+        oldest = min(_checked_servers, key=_checked_servers.__getitem__)
+        _checked_servers.pop(oldest, None)
+    _checked_servers[url] = checked_now
 
 
 def _opencode_message(stdout: str, stderr: str, returncode: int, model: str) -> AIMessage:
@@ -585,6 +612,11 @@ def _opencode_message(stdout: str, stderr: str, returncode: int, model: str) -> 
         if not isinstance(event, dict):
             continue
         part = event.get("part") or {}
+        event_agent = event.get("agent") or (part.get("agent") if isinstance(part, dict) else None)
+        if isinstance(event_agent, str) and event_agent and event_agent != OPENCODE_AGENT:
+            raise SubscriptionLLMError(
+                f"OpenCode ran with unexpected agent {event_agent!r} (expected {OPENCODE_AGENT!r})"
+            )
         if event.get("type") == "error":
             error = event.get("error") or {}
             data = error.get("data") or {}
@@ -594,7 +626,7 @@ def _opencode_message(stdout: str, stderr: str, returncode: int, model: str) -> 
                 reason += f" (HTTP {status})"
             if status == 401:
                 reason += "; sign in again with `opencode auth login`"
-            raise SubscriptionLLMError(f"OpenCode call failed: {reason}")
+            raise SubscriptionLLMError(f"OpenCode call failed: {reason}", auth_failed=status == 401)
         if event.get("type") == "text":
             text.append(part.get("text") or "")
         elif event.get("type") == "step_finish":
@@ -694,16 +726,21 @@ class OpenCodeSubscriptionChatModel(_CliChatModel):
                 "\n\nReply with ONLY one raw JSON value matching this JSON schema:\n"
                 + json.dumps(json_schema, separators=(",", ":"))
             )
-        stdout, stderr, returncode = _run_process(
-            "OpenCode CLI",
-            self._command(attach_url),
-            prompt,
-            env=_opencode_environment(),
-            slots=_opencode_slots,
-            timeout=self.timeout,
-            on_start=on_start,
-        )
-        return _opencode_message(stdout, stderr, returncode, self.model)
+        try:
+            stdout, stderr, returncode = _run_process(
+                "OpenCode CLI",
+                self._command(attach_url),
+                prompt,
+                env=_opencode_environment(),
+                slots=_opencode_slots,
+                timeout=self.timeout,
+                on_start=on_start,
+            )
+            return _opencode_message(stdout, stderr, returncode, self.model)
+        except Exception:
+            if attach_url:
+                _checked_servers.pop(attach_url, None)
+            raise
 
 
 # ---------------------------------------------------------------------------
@@ -849,6 +886,7 @@ def choose_abundant_pool(path: Path | None = None, now: float | None = None) -> 
 
 ROUTE_CACHE_SECONDS = 60.0
 FAILURE_COOLDOWN_SECONDS = 300.0
+AUTH_FAILURE_COOLDOWN_SECONDS = 3600.0
 ROUTE_CLAUDE = "Claude subscription"
 ROUTE_OPENCODE = "OpenCode Go"
 
@@ -893,8 +931,13 @@ class SupplyRoutedChatModel(BaseChatModel):
             if pool != self._pool or self._checked_at is None:
                 if pool:
                     route = f"Claude subscription {pool.id}"
+                elif (
+                    now >= self._blocked_until.get(ROUTE_OPENCODE, 0.0)
+                    and opencode_fallback_enabled()
+                ):
+                    route = ROUTE_OPENCODE
                 else:
-                    route = "OpenCode Go" if opencode_fallback_enabled() else "OpenRouter"
+                    route = "OpenRouter"
                 logger.info(f"MIND_LLM_PROVIDER=auto: routing {self.model} to {route}")
             self._pool, self._checked_at = pool, now
         return self._pool
@@ -905,27 +948,33 @@ class SupplyRoutedChatModel(BaseChatModel):
         if now >= self._blocked_until.get(ROUTE_CLAUDE, 0.0):
             pool = self._current_pool()
             if pool is not None:
-                claude = ClaudeSubscriptionChatModel(
-                    model=claude_model_for(self.model),
-                    config_dir=pool.config_dir,
-                    timeout=self.timeout,
+                yield (
+                    ROUTE_CLAUDE,
+                    ClaudeSubscriptionChatModel(
+                        model=claude_model_for(self.model),
+                        config_dir=pool.config_dir,
+                        timeout=self.timeout,
+                    ),
                 )
-                self._billed_model = claude.model_name
-                yield ROUTE_CLAUDE, claude
         if now >= self._blocked_until.get(ROUTE_OPENCODE, 0.0) and opencode_fallback_enabled():
-            opencode = OpenCodeSubscriptionChatModel(model=opencode_model(), timeout=self.timeout)
-            self._billed_model = opencode.model_name
-            yield ROUTE_OPENCODE, opencode
+            yield (
+                ROUTE_OPENCODE,
+                OpenCodeSubscriptionChatModel(model=opencode_model(), timeout=self.timeout),
+            )
 
     def _paid(self) -> BaseChatModel:
         if self._openrouter is None:
             self._openrouter = self.openrouter_factory()
-        self._billed_model = self.model
         return self._openrouter
 
     def _note_failure(self, route: str, error: Exception) -> None:
-        self._blocked_until[route] = time.monotonic() + FAILURE_COOLDOWN_SECONDS
-        logger.warning(f"{route} failed; skipping it for {FAILURE_COOLDOWN_SECONDS:g} s: {error}")
+        cooldown = (
+            AUTH_FAILURE_COOLDOWN_SECONDS
+            if isinstance(error, SubscriptionLLMError) and error.auth_failed
+            else FAILURE_COOLDOWN_SECONDS
+        )
+        self._blocked_until[route] = time.monotonic() + cooldown
+        logger.warning(f"{route} failed; skipping it for {cooldown:g} s: {error}")
 
     def _generate(
         self,
@@ -936,10 +985,15 @@ class SupplyRoutedChatModel(BaseChatModel):
     ) -> ChatResult:
         for route, llm in self._subscriptions():
             try:
-                return llm._generate(messages, stop)
+                result = llm._generate(messages, stop)
             except (SubscriptionLLMError, TimeoutError) as error:
                 self._note_failure(route, error)
-        return self._paid()._generate(messages, stop, **kwargs)
+            else:
+                self._billed_model = llm.model_name
+                return result
+        result = self._paid()._generate(messages, stop, **kwargs)
+        self._billed_model = self.model
+        return result
 
     async def _agenerate(
         self,
@@ -950,10 +1004,15 @@ class SupplyRoutedChatModel(BaseChatModel):
     ) -> ChatResult:
         for route, llm in self._subscriptions():
             try:
-                return await llm._agenerate(messages, stop)
+                result = await llm._agenerate(messages, stop)
             except (SubscriptionLLMError, TimeoutError) as error:
                 self._note_failure(route, error)
-        return await self._paid()._agenerate(messages, stop, **kwargs)
+            else:
+                self._billed_model = llm.model_name
+                return result
+        result = await self._paid()._agenerate(messages, stop, **kwargs)
+        self._billed_model = self.model
+        return result
 
     def with_structured_output(self, schema: dict | type, **kwargs: Any) -> Runnable:
         """Routes each call, with the same fallback as a plain one.
@@ -965,17 +1024,27 @@ class SupplyRoutedChatModel(BaseChatModel):
         def invoke(value: Any) -> Any:
             for route, llm in self._subscriptions():
                 try:
-                    return llm.with_structured_output(schema, **kwargs).invoke(value)
+                    result = llm.with_structured_output(schema, **kwargs).invoke(value)
                 except (SubscriptionLLMError, TimeoutError) as error:
                     self._note_failure(route, error)
-            return self._paid().with_structured_output(schema, **kwargs).invoke(value)
+                else:
+                    self._billed_model = llm.model_name
+                    return result
+            result = self._paid().with_structured_output(schema, **kwargs).invoke(value)
+            self._billed_model = self.model
+            return result
 
         async def ainvoke(value: Any) -> Any:
             for route, llm in self._subscriptions():
                 try:
-                    return await llm.with_structured_output(schema, **kwargs).ainvoke(value)
+                    result = await llm.with_structured_output(schema, **kwargs).ainvoke(value)
                 except (SubscriptionLLMError, TimeoutError) as error:
                     self._note_failure(route, error)
-            return await self._paid().with_structured_output(schema, **kwargs).ainvoke(value)
+                else:
+                    self._billed_model = llm.model_name
+                    return result
+            result = await self._paid().with_structured_output(schema, **kwargs).ainvoke(value)
+            self._billed_model = self.model
+            return result
 
         return RunnableLambda(invoke, afunc=ainvoke)
