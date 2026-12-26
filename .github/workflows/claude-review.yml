@@ -1,51 +1,57 @@
 name: Claude Auto Review
 
-# ## Authentication (NPC-1150; ports npc-simulation NPC-953)
+# ## Authentication (NPC-1150, NPC-1967; parity with npc-simulation)
 #
-# This workflow authenticates with the Claude Max subscription via
+# The PRIMARY credential is the Claude Max subscription via
 # `CLAUDE_CODE_OAUTH_TOKEN`, falling back to `ANTHROPIC_API_KEY` only when the
-# OAuth secret is absent. The two are NEVER both set to a non-empty value,
-# because Claude Code's credential precedence puts `ANTHROPIC_API_KEY` ABOVE
-# `CLAUDE_CODE_OAUTH_TOKEN` (https://code.claude.com/docs/en/authentication.md).
-# Setting both would silently keep every run on API billing while the workflow
-# looked migrated -- and this workflow runs on EVERY push to EVERY PR, so it is
-# the bulk of the spend. The "Select Claude credential" step prints which path
-# was chosen, so the billing question is answerable from the run log.
+# OAuth secret is absent (see "Secondary account first" below for the account
+# order). The primary OAuth token and the API key are NEVER both set to a
+# non-empty value, because Claude Code's credential precedence puts
+# `ANTHROPIC_API_KEY` ABOVE `CLAUDE_CODE_OAUTH_TOKEN`
+# (https://code.claude.com/docs/en/authentication.md). Setting both would
+# silently keep every run on API billing while the workflow looked migrated.
+# The "Select Claude credential" step prints which path was chosen so the
+# billing question is answerable from the run log.
+#
+# ## Secondary account first, primary as the fallback (NPC-1967)
+#
+# Automated jobs default to the SECONDARY account
+# (`CLAUDE_CODE_OAUTH_TOKEN_SECONDARY`) and fall back to the PRIMARY
+# (`CLAUDE_CODE_OAUTH_TOKEN`, or `ANTHROPIC_API_KEY` when no OAuth secret
+# exists) only when the secondary run never reached the model, established by
+# `tools/claude_run_reached_model.py` from the run's execution file. A
+# secondary run that did model work and then failed is never re-run, because
+# its findings may already be posted.
+#
+# When the secondary secret is ABSENT the job goes straight to the primary and
+# prints a warning in the log.
 #
 # ## Token lifetime -- no CI-visible expiry warning
 #
 # `claude setup-token` mints a token that lives ONE YEAR. Nothing in this
-# workflow, the action, or GitHub warns as that date approaches: the token
-# simply stops working and reviews start failing to authenticate. Re-mint with:
+# workflow, the action, or GitHub warns as that date approaches. Re-mint with:
 #
 #     claude setup-token
 #
-# then update the repository secret `CLAUDE_CODE_OAUTH_TOKEN` under
-# Settings -> Secrets and variables -> Actions.
+# then update `CLAUDE_CODE_OAUTH_TOKEN` (and `CLAUDE_CODE_OAUTH_TOKEN_SECONDARY`
+# from the secondary account) under Settings -> Secrets and variables -> Actions.
 #
-# The token is ACCOUNT-scoped, not repo-scoped, so ONE value serves both this
-# repo and emergent-npcs/npc-simulation. Re-minting rotates it for both, so both
-# repo secrets must be updated together -- and the date below must be updated in
-# both files, since neither repo can see the other's copy.
+#     CLAUDE_CODE_OAUTH_TOKEN minted on: 2026-07-30   (expires ~2027-07-30)
 #
-#     CLAUDE_CODE_OAUTH_TOKEN minted on: 2026-07-30   (expires ~2027-07-30; re-mint with
-#     'claude setup-token' before then -- there is no CI-visible expiry warning)
+# ## Untracked runs (workflow_dispatch) & delivery verification
 #
-# That date is the one recorded in npc-simulation's .github/workflows/claude-review.yml
-# for the same token. If this repo's secret is set from a NEWLY minted token rather
-# than the existing one, correct the date here.
+# `track_progress: true` is rejected on `workflow_dispatch`, so it is enabled
+# only on the allowlisted `pull_request` actions. A dispatched run posts one
+# comment opening with `Claude finished this review (untracked run).`
+#
+# A green action step does not prove a review was posted (the model can stop
+# after refused tool calls with nothing written). The "Did the review post
+# anything?" step checks the PR via `tools/claude_review_delivered.py`, fails
+# the job if nothing was delivered, and posts an explicit failure marker comment.
 
 on:
   pull_request:
     types: [opened, synchronize, ready_for_review, reopened]
-  # Manual retrigger lever -- exists because trigger EVENTS can be dropped with no
-  # run object left behind to detect. During the 2026-08-06 GitHub Actions outage
-  # (hosted-runner acquisition failures), pushes to an open PR produced no runs at
-  # all; on recovery nothing replays a dropped `synchronize`, so the only ways to
-  # get the tip reviewed were an empty commit or a close/reopen, both of which
-  # mutate PR state. `gh workflow run claude-review.yml -f pr_number=<N>` does not.
-  # NOTE: dispatch resolves the workflow file from the DEFAULT branch, so this
-  # trigger only becomes usable once this change is on main.
   workflow_dispatch:
     inputs:
       pr_number:
@@ -53,23 +59,43 @@ on:
         required: true
         type: string
 
-# A review describes a snapshot. Once a newer push lands, the in-flight review's
-# verdict describes code that no longer exists, so finishing it burns a full run
-# to produce an answer nobody can act on. Cancel it and review the new tip.
-# ci.yml already takes this position for PR runs; this matches it.
-#
-# `github.workflow` scopes the group to this workflow, so a CI run on the same PR
-# is not cancelled by a push here.
-# The `|| inputs.pr_number` half serves workflow_dispatch, where there is no
-# `pull_request` payload; both spellings resolve to the same PR number, so a
-# dispatch-triggered review and a push-triggered one share a group and the
-# newer one still cancels the stale one.
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || inputs.pr_number }}
-  cancel-in-progress: true
-
 jobs:
+  # Decides whether `review` runs; see tools/claude_review_gate.py. Prevents
+  # duplicate reviews on ready_for_review flips of an already-reviewed SHA and
+  # skips merge-only pushes that do not touch PR-owned files.
+  gate:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 1
+      - name: Decide whether to review
+        id: decide
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          RUN_ID: ${{ github.run_id }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/claude_review_gate.py
+
   review:
+    needs: gate
+    if: needs.gate.outputs.run == 'true'
+    # Job-level concurrency (NOT workflow-level): only a run whose gate said
+    # "review" joins the cancel group, so a skipped ready_for_review or
+    # merge-only run never cancels an in-flight review.
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.event.pull_request.number || inputs.pr_number }}
+      cancel-in-progress: true
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -77,78 +103,70 @@ jobs:
       id-token: write
       actions: read
     steps:
-      # fetch-depth stays at 1 deliberately. A checkout@v5 shallow fetch on a PR
-      # creates exactly one ref (refs/remotes/pull/<N>/merge), so `origin/main`
-      # does NOT exist and both `git diff origin/main...HEAD` and
-      # `git show origin/main:<path>` fail with "fatal: invalid object name
-      # 'origin/main'". The review prompt below uses `gh pr diff` for the diff and
-      # `git show HEAD:<path>` for committed file content, neither of which needs
-      # more history -- so deepening the fetch would cost clone time to enable
-      # commands nothing asks for.
       - uses: actions/checkout@v5
         with:
           fetch-depth: 1
-          # Empty on pull_request events (checkout's default already fetches the
-          # PR merge ref). On workflow_dispatch there is no PR-derived default, so
-          # point at the same merge ref explicitly -- the review must see the
-          # PR-merged-into-base tree either way.
           ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/pull/{0}/merge', inputs.pr_number) || '' }}
 
-      # Decide the credential BEFORE the action runs, and say so out loud.
-      #
-      # Only presence booleans cross into the step: `secrets.X != ''` evaluates
-      # in the workflow expression context and yields the string "true"/"false",
-      # so no credential value ever reaches this step's shell, log, or env.
-      #
-      # Secrets are unavailable in job-level `if:` and in `concurrency:`, but
-      # they ARE available in step-level `env:`, which is why the selection
-      # lives here rather than further up.
       - name: Select Claude credential
         id: auth
         env:
           OAUTH_PRESENT: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN != '' }}
           API_KEY_PRESENT: ${{ secrets.ANTHROPIC_API_KEY != '' }}
+          SECONDARY_PRESENT: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_SECONDARY != '' }}
         run: |
           set -euo pipefail
+          echo "secondary=$SECONDARY_PRESENT" >> "$GITHUB_OUTPUT"
           if [ "$OAUTH_PRESENT" = "true" ]; then
             echo "mode=oauth" >> "$GITHUB_OUTPUT"
-            echo "AUTH PATH: CLAUDE_CODE_OAUTH_TOKEN (Claude Max subscription)."
-            echo "  Usage bills against the subscription, not the metered API."
+            primary_desc="CLAUDE_CODE_OAUTH_TOKEN (Claude Max subscription)"
             if [ "$API_KEY_PRESENT" = "true" ]; then
-              echo "  NOTE: ANTHROPIC_API_KEY is also configured but is deliberately"
-              echo "        NOT passed to the action -- it outranks the OAuth token and"
-              echo "        would silently restore API billing."
+              echo "NOTE: ANTHROPIC_API_KEY is also configured but is deliberately"
+              echo "      NOT passed to the action -- it outranks the OAuth token and"
+              echo "      would silently restore API billing."
             fi
           elif [ "$API_KEY_PRESENT" = "true" ]; then
             echo "mode=api_key" >> "$GITHUB_OUTPUT"
-            echo "AUTH PATH: ANTHROPIC_API_KEY (metered API billing)."
-            echo "  CLAUDE_CODE_OAUTH_TOKEN is not set, so this run is API-billed."
-            echo "  To move billing onto the Max subscription, run 'claude setup-token'"
-            echo "  and store the result as the CLAUDE_CODE_OAUTH_TOKEN repo secret."
+            primary_desc="ANTHROPIC_API_KEY (metered API billing; CLAUDE_CODE_OAUTH_TOKEN is not set)"
           else
-            echo "::error::No Claude credential configured. Set either CLAUDE_CODE_OAUTH_TOKEN (preferred) or ANTHROPIC_API_KEY as a repository secret."
+            echo "mode=none" >> "$GITHUB_OUTPUT"
+            primary_desc="none (neither CLAUDE_CODE_OAUTH_TOKEN nor ANTHROPIC_API_KEY is set)"
+          fi
+          if [ "$SECONDARY_PRESENT" = "true" ]; then
+            echo "AUTH PATH: SECONDARY account first (CLAUDE_CODE_OAUTH_TOKEN_SECONDARY)."
+            echo "  Fallback: PRIMARY account, $primary_desc,"
+            echo "  used only if the secondary run never reaches the model."
+          elif [ "$OAUTH_PRESENT" = "true" ] || [ "$API_KEY_PRESENT" = "true" ]; then
+            echo "AUTH PATH: PRIMARY account only -- CLAUDE_CODE_OAUTH_TOKEN_SECONDARY is NOT set,"
+            echo "  so the secondary-first default cannot apply and there is no fallback."
+            echo "  Primary credential: $primary_desc."
+            echo "::warning::CLAUDE_CODE_OAUTH_TOKEN_SECONDARY is not set; this review runs on the primary account."
+          else
+            echo "::error::No Claude credential configured. Set CLAUDE_CODE_OAUTH_TOKEN_SECONDARY (default), CLAUDE_CODE_OAUTH_TOKEN (fallback) or ANTHROPIC_API_KEY as a repository secret."
             exit 1
           fi
 
-      - uses: anthropics/claude-code-action@v1
+      - name: Record when the review began
+        id: began
+        run: echo "at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
+      - name: Review (secondary account, default)
+        id: review_secondary
+        if: steps.auth.outputs.secondary == 'true'
+        continue-on-error: true
+        uses: anthropics/claude-code-action@v1
         with:
-          additional_permissions: |
+          additional_permissions: &review_permissions |
             actions: read
-          # Agents push and open PRs as this App. The action refuses any non-User
-          # actor not named here, failing before the model runs. Named rather than
-          # '*', which would let any App drive the prompt.
-          allowed_bots: emergent-npcs-agent
-          # Exactly one of these is non-empty, by construction: the OAuth secret
-          # passes through as-is (empty when unset), and the API key is passed
-          # only when the selection step above chose it. See the precedence note
-          # at the top of this file for why "set both and let the action sort it
-          # out" is not an option.
-          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          anthropic_api_key: ${{ steps.auth.outputs.mode == 'api_key' && secrets.ANTHROPIC_API_KEY || '' }}
-          track_progress: true
-          prompt: |
+          allowed_bots: &review_allowed_bots emergent-npcs-agent
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN_SECONDARY }}
+          anthropic_api_key: ''
+          track_progress: &review_track_progress ${{ github.event_name == 'pull_request' && (github.event.action == 'opened' || github.event.action == 'synchronize' || github.event.action == 'ready_for_review' || github.event.action == 'reopened') }}
+          prompt: &review_prompt |
             REPO: ${{ github.repository }}
             PR NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
+
+            ${{ (github.event_name == 'workflow_dispatch') && 'This run has NO progress comment to edit (it was dispatched by hand). Post the whole review as ONE top-level comment with `gh pr comment`, and make its first line exactly: `Claude finished this review (untracked run).` Review tooling waits for that line.' || '' }}
 
             You are reviewing a pull request for the NPC "Mind tier" repository: a
             Python MCP (Model Context Protocol) server providing LLM-based
@@ -156,8 +174,16 @@ jobs:
             conventions live in `mind/CLAUDE.md` (the Python package is rooted at
             `mind/src/mind/`, NOT the git root). Read it before reviewing.
 
-            Review the diff against these standards. Post specific, actionable
-            inline comments; do not restate the whole diff. Be concise and high-signal.
+            ## Mandatory full-diff coverage
+
+            **You MUST read every file in `gh pr diff` line by line before writing
+            your verdict.** Never skim one file and leave the rest of the diff
+            unreviewed. Inspect the full file list (`gh pr diff --name-only`) and
+            read every changed file's diff; if a diff is very large, read it in
+            file-scoped chunks (`gh pr diff -- <path>` or `git show HEAD:<path>`)
+            until every changed file has been examined. If budget genuinely forces
+            you to stop early, post what you have and list the exact unreviewed
+            files — never stop after reading one file while budget remains.
 
             ## Known state of THIS environment -- read before reporting anything as new
 
@@ -175,13 +201,13 @@ jobs:
             working tree is not part of the PR, so never quote it as evidence of
             what the PR contains.
 
-            **3. You cannot run the test suite here.** `uv run pytest` needs a
-            full `uv sync` (torch, plus a HuggingFace model download), which
-            this job deliberately does not perform -- that is what
-            `.github/workflows/ci.yml` is for, and it runs on the same PR. For
-            anything covered only by the tests, say plainly that you could not
-            verify it; never imply you did. Check the CI job's conclusion via the
-            `mcp__github_ci__*` tools rather than guessing.
+            **3. Test execution scope.** `uv run pytest` needs a full `uv sync`
+            (torch, plus a HuggingFace model download), which this job deliberately
+            does not perform -- that is what `.github/workflows/ci.yml` is for, and
+            it runs on the same PR. You CAN run stdlib-only Python unit tests with
+            `python3 -m unittest` when relevant (e.g., `tools/`). For anything
+            covered only by `uv run pytest`, say plainly that you could not verify
+            it locally and check CI's conclusion via `mcp__github_ci__get_ci_status`.
 
             ## Python style and tooling
             - Code must satisfy ruff (config in `mind/pyproject.toml`): rules
@@ -203,22 +229,22 @@ jobs:
             - This is the Mind tier of a three-tier system (Controller -> Client ->
               Mind). It must stay free of Godot/engine dependencies and must not
               assume a particular simulation client.
-            - The cognitive pipeline is a 4-step async LangGraph StateGraph:
-              memory_query -> memory_retrieval -> cognitive_update ->
-              action_selection (plus on-demand memory_consolidation). State flows
-              through the `PipelineState` model. Flag changes that bypass the
-              pipeline, mutate shared state unsafely, or break the node contract.
+            - The cognitive pipeline is a 3-step async LangGraph StateGraph:
+              memory_query -> memory_retrieval -> reflection (plus on-demand
+              memory_consolidation). State flows through `PipelineState`. Flag
+              changes that bypass the pipeline, mutate shared state unsafely, or
+              break the node contract.
             - MCP surface (create_mind / decide_action / consolidate_memories /
-              cleanup_mind and the mind:// resources): flag changes to tool
-              signatures or returned shapes that would break the Godot client
-              without a corresponding note, and ensure observation/action payloads
-              stay serializable.
+              cleanup_mind / relink_mind / forget_mind and mind:// resources):
+              flag changes to tool signatures or returned shapes that would break
+              the Godot client without a corresponding note, and ensure
+              observation/action payloads stay serializable.
             - Memory: ChromaDB vector store with ID-based deduplication, importance
               scoring, recency decay, and a daily buffer consolidated on demand.
               Flag changes that could leak duplicates, drop importance/recency
               handling, or break consolidation.
-            - LLM calls go through the OpenRouter-backed clients in `apis/`; flag
-              hardcoded keys, missing async handling, or unbounded token usage.
+            - LLM calls go through the clients in `apis/`; flag hardcoded keys,
+              missing async handling, credential leaks, or unbounded token usage.
 
             ## CI parity
             - `.github/workflows/ci.yml` and `.pre-commit-config.yaml` carry an
@@ -228,45 +254,170 @@ jobs:
               one without the other, or that widens or narrows the pytest scope on
               only one side.
 
-            ## Testing
+            ## Testing & Hygiene
             - Tests use pytest (`asyncio_mode = auto`), split into
-              `mind/tests/unit/` and `mind/tests/integration/`; run via
-              `uv run pytest`. Test files are named `test_*.py`.
-            - New behavior should add unit tests; bug fixes should add a regression
-              test that fails before the fix. Flag new logic with no test coverage
-              and bug-fix PRs with no regression test.
-            - Prefer fast unit tests (the pre-commit hook runs `tests/unit`);
-              reserve integration tests for MCP server / pipeline / ChromaDB
-              boundaries.
-
-            ## Hygiene
+              `mind/tests/unit/` and `mind/tests/integration/`. New behavior should
+              add unit tests; bug fixes should add a regression test that fails
+              before the fix. Flag new logic with no test coverage and bug-fix PRs
+              with no regression test.
             - No secrets / API keys committed; configuration comes from the
-              environment (e.g. OPENROUTER_API_KEY).
+              environment.
             - Notebooks are stripped by nbstripout - flag committed notebook outputs.
-            - Keep docstrings and docs accurate; per
-              `mind/docs/meta/style-guide.md`, docs should be concise and
-              purpose-focused.
 
-            ## Review style
-            - **State what you verified and what you did not.** If a claim rests on
-              reading rather than running, say so explicitly.
-            - Prefix minor issues with `nit: `.
+            ## Review Style Guidelines
+
+            Be brief about the VERDICT and thorough about the FINDINGS.
+
+            - **Overall assessment: a few sentences.** Ship / needs work / blocked,
+              plus the single most important reason. Do not recap what the PR does.
+            - **Every finding MUST include:**
+              - a `file:line` citation (or path plus a quoted snippet)
+              - a concrete failure scenario — the input, state, or sequence that
+                triggers it, and what goes wrong
+              - a specific suggested fix, not a vague direction to explore
+              - a severity: `blocking`, `should-fix`, or `nit:`
+            - Use inline comments for code-specific issues; reserve the top-level
+              comment for cross-cutting findings and the verdict.
             - **Hold your ground on a finding you raise.** State it at its severity
-              and stop. Do not follow it with a recommendation to keep the thing you
-              just flagged ("I'd lean toward keeping it") -- that hands the author a
-              reason to decline that you do not hold. If you doubt the finding, say so.
-            - **A long comment is a finding, not a style preference.** Ask what a
-              reader of that line needs; derivations, history and review argument
-              belong in the commit, the PR or a test's docstring. A comment
-              describing another PR, branch or repo's state ("in flight", "not yet
-              merged", "until X lands") is a defect: it goes false with no code change.
-            - For revisions, verify previous comments were actually addressed -- by
-              re-reading the cited lines with `git show HEAD:<path>`, not by
-              trusting a "fixed" reply -- AND review the new code on its own merits.
+              and stop; do not hedge it away in the same sentence.
+            - **State what you verified and what you did not.** Distinguish what
+              you ran from what you only read, and cite CI status via
+              `mcp__github_ci__get_ci_status`.
+            - **Re-read the PR body and disposition comments at verdict time.**
+              Before writing the verdict, run
+              `gh pr view <N> --json body,comments,headRefOid` and judge the body
+              and comments as they stand then. For revisions, verify previous
+              findings by re-reading the cited lines with `git show HEAD:<path>`,
+              not by trusting a "fixed" reply. The author's dispositions live in
+              the newest comment headed `Review disposition`
+              (`<!-- review-disposition:v1 ... -->`): verify each FIXED row against
+              the committed head, re-raise a DECLINED or DEFERRED row only by
+              engaging its stated reason, and leave an AWAITING row for the
+              maintainer.
+            - **Merge commits:** if commits since your last review include a merge
+              commit, review `git show --cc <sha>` for it (those hunks are this
+              PR's own conflict-resolution decisions). If the shallow checkout
+              lacks the object, say explicitly that merge resolutions went
+              unreviewed rather than skipping silently.
+            - **End the review with a line-anchored verdict line**, e.g.:
+              `Verdict: ship` / `Verdict: needs work` / `Verdict: blocked`.
+          claude_args: &review_claude_args |
+            --allowedTools "mcp__github_inline_comment__create_inline_comment,Bash(gh pr comment:*),Bash(gh pr diff:*),Bash(gh pr view:*),mcp__github_ci__get_ci_status,mcp__github_ci__get_workflow_run_details,mcp__github_ci__download_job_log,Bash(python3 -m unittest:*),Bash(git show:*),Bash(git log:*),Bash(git status:*),Bash(git diff:*),Bash(git grep:*)"
 
-            If the PR looks good, say so briefly and note anything worth a
-            follow-up. Otherwise concentrate on correctness, the pipeline / MCP
-            contracts, and missing tests.
+      - name: Did the secondary run reach the model?
+        id: secondary_check
+        if: steps.review_secondary.outcome == 'failure'
+        env:
+          EXECUTION_FILE: ${{ steps.review_secondary.outputs.execution_file || format('{0}/claude-execution-output.json', runner.temp) }}
+        run: |
+          set -uo pipefail
+          verdict=$(python3 tools/claude_run_reached_model.py --execution-file "$EXECUTION_FILE") || rc=$?
+          echo "claude_run_reached_model.py exit code: ${rc:-0}"
+          echo "$verdict"
+          value="${verdict#REACHED-MODEL: }"
+          echo "::notice title=REACHED-MODEL::${value:-unknown}"
+          case "$verdict" in
+            "REACHED-MODEL: yes") echo "retry=false" >> "$GITHUB_OUTPUT"
+              echo "The secondary run did model work and then failed; it is NOT re-run on the primary." ;;
+            *) echo "retry=true" >> "$GITHUB_OUTPUT"
+              echo "The secondary run never reached the model; falling back to the PRIMARY account." ;;
+          esac
 
-          claude_args: |
-            --allowedTools "mcp__github_inline_comment__create_inline_comment,Bash(gh pr comment:*),Bash(gh pr diff:*),Bash(gh pr view:*),mcp__github_ci__get_ci_status,mcp__github_ci__get_workflow_run_details,mcp__github_ci__download_job_log,Bash(git show:*),Bash(git log:*),Bash(git status:*),Bash(git diff:*)"
+      - name: Review (primary account, fallback)
+        id: review_primary
+        if: steps.auth.outputs.mode != 'none' && (steps.auth.outputs.secondary != 'true' || steps.secondary_check.outputs.retry == 'true')
+        uses: anthropics/claude-code-action@v1
+        with:
+          additional_permissions: *review_permissions
+          allowed_bots: *review_allowed_bots
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          anthropic_api_key: ${{ steps.auth.outputs.mode == 'api_key' && secrets.ANTHROPIC_API_KEY || '' }}
+          track_progress: *review_track_progress
+          prompt: *review_prompt
+          claude_args: *review_claude_args
+
+      - name: Annotate whether the primary run reached the model
+        if: steps.review_primary.outcome == 'failure'
+        env:
+          EXECUTION_FILE: ${{ steps.review_primary.outputs.execution_file || format('{0}/claude-execution-output.json', runner.temp) }}
+        run: |
+          set -uo pipefail
+          verdict=$(python3 tools/claude_run_reached_model.py --execution-file "$EXECUTION_FILE") || rc=$?
+          echo "claude_run_reached_model.py exit code: ${rc:-0}"
+          echo "$verdict"
+          value="${verdict#REACHED-MODEL: }"
+          echo "::notice title=REACHED-MODEL::${value:-unknown}"
+
+      - name: Did the review post anything?
+        id: delivery
+        if: steps.review_secondary.outcome == 'success' || steps.review_primary.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number || inputs.pr_number }}
+          SINCE: ${{ steps.began.outputs.at }}
+        run: |
+          set -uo pipefail
+          verdict=$(python3 tools/claude_review_delivered.py --repo "$GITHUB_REPOSITORY" --pr "$PR" --since "$SINCE") || rc=$?
+          echo "claude_review_delivered.py exit code: ${rc:-0}"
+          echo "$verdict"
+          case "$verdict" in
+            "REVIEW-DELIVERED: yes"*) echo "delivered=yes" >> "$GITHUB_OUTPUT" ;;
+            *) echo "delivered=no" >> "$GITHUB_OUTPUT"
+              echo "::error::The review step succeeded but this run posted no review: $verdict" ;;
+          esac
+
+      - name: Fail when no review completed
+        if: (steps.review_secondary.outcome == 'failure' && steps.review_primary.outcome != 'success') || steps.delivery.outputs.delivered == 'no'
+        env:
+          PRIMARY_OUTCOME: ${{ steps.review_primary.outcome }}
+          DELIVERED: ${{ steps.delivery.outputs.delivered }}
+        run: |
+          if [ "$DELIVERED" = "no" ]; then
+            echo "::error::The review step succeeded but posted no review, comment or inline comment on the PR."
+          else
+            echo "::error::The secondary review failed and no primary fallback review succeeded (primary outcome: '$PRIMARY_OUTCOME'; it is 'skipped' when the secondary had already reached the model, or when no primary credential is configured)."
+          fi
+          exit 1
+
+      - name: Report which account served the review
+        if: always()
+        env:
+          SECONDARY_OUTCOME: ${{ steps.review_secondary.outcome }}
+          PRIMARY_OUTCOME: ${{ steps.review_primary.outcome }}
+          DELIVERED: ${{ steps.delivery.outputs.delivered }}
+        run: |
+          set -uo pipefail
+          if [ "$DELIVERED" = "no" ]; then
+            line="NO REVIEW COMPLETED (secondary: $SECONDARY_OUTCOME, primary: $PRIMARY_OUTCOME): the review step succeeded but posted nothing on the PR."
+            echo "::warning::$line"
+          elif [ "$SECONDARY_OUTCOME" = "success" ]; then
+            line="Review served by the SECONDARY account (default)."
+          elif [ "$PRIMARY_OUTCOME" = "success" ] && [ "$SECONDARY_OUTCOME" = "failure" ]; then
+            line="Review served by the PRIMARY account (fallback): the secondary account failed before reaching the model."
+          elif [ "$PRIMARY_OUTCOME" = "success" ]; then
+            line="Review served by the PRIMARY account: CLAUDE_CODE_OAUTH_TOKEN_SECONDARY is not set, so there was no secondary attempt."
+          else
+            line="NO REVIEW COMPLETED (secondary: $SECONDARY_OUTCOME, primary: $PRIMARY_OUTCOME)."
+            echo "::warning::$line"
+          fi
+          echo "$line"
+          echo "$line" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Mark a run that left no review on the PR
+        if: failure() && (github.event_name == 'workflow_dispatch' || steps.delivery.outputs.delivered == 'no')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number || inputs.pr_number }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          DELIVERED: ${{ steps.delivery.outputs.delivered }}
+        run: |
+          set -uo pipefail
+          case "$PR" in ''|*[!0-9]*) echo "::error::pr_number '$PR' is not a number"; exit 1 ;; esac
+          if [ "$DELIVERED" = "no" ]; then
+            what="Claude encountered an error: the review run ($RUN_URL) ended without posting a review."
+          else
+            what="Claude encountered an error in the untracked review ($RUN_URL)."
+          fi
+          gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" \
+            --body "$what Nothing was reviewed; re-dispatch or push to retrigger." \
+            || echo "::warning::could not post the failure marker on #$PR"

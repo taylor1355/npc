@@ -374,6 +374,7 @@ See [docs/planning/roadmap.md](docs/planning/roadmap.md) for detailed planning.
 - **[docs/interfaces/mcp.md](docs/interfaces/mcp.md)** - MCP protocol details
 - **[docs/planning/roadmap.md](docs/planning/roadmap.md)** - Development roadmap and priorities
 - **[docs/planning/backlog/](docs/planning/backlog/)** - Feature specifications
+- **[../.claude/skills/pr-address-review/SKILL.md](../.claude/skills/pr-address-review/SKILL.md)** - PR review feedback workflow, Collaborative Stewardship rules, and `tools/pr_dispositions.sh` usage
 
 ## Design Principles
 
