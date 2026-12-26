@@ -6,7 +6,7 @@ import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import chromadb
 import numpy as np
@@ -34,9 +34,6 @@ from .retrieval import (
     reinforced_time,
     should_reinforce,
 )
-
-if TYPE_CHECKING:
-    pass
 
 logger = get_logger()
 
@@ -176,7 +173,13 @@ class EmbeddingModelPool:
         return replica
 
     def get_encoder(self, model_name: str, device: str | None = None) -> Any:
-        """Ensure at least one replica is loaded for ``(model_name, device)`` and return it."""
+        """Ensure at least one replica is loaded for ``(model_name, device)`` and return it.
+
+        Load/inspection handle only (e.g. ``get_embedding_dimension()`` or identity
+        checks): callers must NOT invoke ``.encode()`` directly on the returned
+        object, which would bypass the per-replica lock. Use :meth:`encode` or
+        :meth:`checkout` for all encoding.
+        """
         bucket = self._get_or_create_bucket(model_name, device)
         should_spawn = False
         with bucket.condition:
@@ -245,7 +248,7 @@ class EmbeddingModelPool:
             finally:
                 with bucket.condition:
                     replica.busy = False
-                    bucket.condition.notify()
+                    bucket.condition.notify_all()
 
     def encode(
         self,
@@ -279,10 +282,6 @@ class EmbeddingModelPool:
 
 # Process-wide default encoder pool shared across all VectorDBMemory instances.
 DEFAULT_EMBEDDING_POOL = EmbeddingModelPool()
-
-
-def _normalize_memory_content(content: str) -> str:
-    return " ".join(content.strip().lower().split())
 
 
 def _cosine_distance(a: np.ndarray, b: np.ndarray) -> float:
@@ -456,7 +455,9 @@ class VectorDBMemory:
             )
         self.recency_reinforcement_alpha = recency_reinforcement_alpha
 
-        # Initialize shared embedding model from pool
+        # Initialize shared embedding model from pool. `self.encoder` is kept for
+        # inspection (e.g. embedding dimension) and test identity checks only;
+        # all encoding MUST go through `self._encode(...)` so the pool lock is held.
         self.embedding_model = embedding_model
         self.device = device
         self._embedding_pool = embedding_pool or DEFAULT_EMBEDDING_POOL
@@ -494,7 +495,7 @@ class VectorDBMemory:
         )
 
     def _open_collection(self, collection_name: str):
-        """Open the named collection, guaranteeing its vectors came from self.encoder.
+        """Open the named collection, guaranteeing its vectors came from self.embedding_model.
 
         A collection is only usable if the model that wrote its vectors is the one that
         will embed the queries. Two ways to violate that fail very differently, and
@@ -507,7 +508,7 @@ class VectorDBMemory:
         So the check is on the model's identity, not on the width: each collection is
         created carrying EMBEDDING_MODEL_KEY, and a non-empty collection whose stamp is
         absent (every collection written before the stamp existed) or names another
-        model is rebuilt from its stored documents under self.encoder. It is never
+        model is rebuilt from its stored documents via self._encode(). It is never
         queried as is and never has new vectors appended beside the old ones.
 
         A rebuild is invisible to the caller apart from the time it takes: ids,
@@ -552,7 +553,7 @@ class VectorDBMemory:
         return self._reembed_collection(collection, written_by)
 
     def _reembed_collection(self, collection, written_by: str | None):
-        """Rebuild `collection` under self.encoder and return the replacement.
+        """Rebuild `collection` via self._encode() and return the replacement.
 
         Built beside the original and swapped in only once it holds every row, so a
         failure at any point before the swap leaves the original untouched and a failure
@@ -714,6 +715,7 @@ class VectorDBMemory:
         zone_id: str | None = None,
         tags: list[str] | None = None,
         subject_ids: list[str] | None = None,
+        memory_id: str | None = None,
     ) -> Memory:
         """Add a memory to the store
 
@@ -736,12 +738,14 @@ class VectorDBMemory:
             tags: Categorical tags for filtering
             subject_ids: Entities this memory is about. Reserved for NPC-401 /
                 NPC-411; no production caller sets it yet.
+            memory_id: Optional stable identifier to preserve across
+                same-day retrieval and consolidation (defaults to a fresh ID).
         """
         tag_list = tags or []
         subject_id_list = subject_ids or []
 
-        # Generate memory ID
-        memory_id = IdGenerator.generate_memory_id()
+        # Generate memory ID unless the caller supplied a stable one (e.g. consolidation)
+        memory_id = memory_id or IdGenerator.generate_memory_id()
 
         # Create memory object
         memory = Memory(
@@ -819,7 +823,6 @@ class VectorDBMemory:
 
         candidates: list[ScoredCandidate] = []
         persisted_ids: set[str] = set()
-        persisted_contents: set[str] = set()
 
         if collection_count > 0:
             # Build tag filter using ChromaDB's native $contains operator
@@ -845,7 +848,6 @@ class VectorDBMemory:
 
             for memory_id, content, metadata_dict, distance in results.iter_first_query():
                 persisted_ids.add(memory_id)
-                persisted_contents.add(_normalize_memory_content(content))
                 candidates.append(
                     ScoredCandidate(
                         memory_id=memory_id,
@@ -858,12 +860,15 @@ class VectorDBMemory:
                 )
 
         if unconsolidated:
-            seen_daily_contents: set[str] = set()
+            seen_daily_ids: set[str] = set()
             for daily in unconsolidated:
-                norm_content = _normalize_memory_content(daily.content)
-                if norm_content in persisted_contents or norm_content in seen_daily_contents:
+                # Deduplicate by stable memory ID (carried through consolidation)
+                # rather than content so a new same-day memory that shares wording
+                # with an older persisted memory from another time/place is not hidden.
+                daily_id = daily.same_day_id
+                if daily_id in persisted_ids or daily_id in seen_daily_ids:
                     continue
-                seen_daily_contents.add(norm_content)
+                seen_daily_ids.add(daily_id)
 
                 cached = daily.cached_embedding(self.embedding_model)
                 if cached is None:

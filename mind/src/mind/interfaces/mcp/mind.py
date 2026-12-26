@@ -419,9 +419,13 @@ class Mind:
             return ""
 
         unit = "game-minute" if elapsed == 1 else "game-minutes"
+        elapsed_line = (
+            f"Elapsed: {elapsed} {unit} "
+            f"(t={self.last_simulation_time} -> t={obs.current_simulation_time})"
+        )
         lines = [
             "[Since Last Deliberation]",
-            f"Elapsed: {elapsed} {unit} (t={self.last_simulation_time} -> t={obs.current_simulation_time})",
+            elapsed_line,
         ]
 
         prev_loc = _format_location_label(

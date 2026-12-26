@@ -131,6 +131,7 @@ class MemoryConsolidationNode(LLMNode):
                 timestamp=self.write_timestamp,
                 location=memory.formed_at_position,
                 zone_id=memory.formed_in_zone_id,
+                memory_id=memory.same_day_id,
             )
         # An insight was formed asleep, about several places: it has no cell to claim.
         for insight in insights:

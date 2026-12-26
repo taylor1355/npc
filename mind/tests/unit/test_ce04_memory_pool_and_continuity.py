@@ -355,13 +355,86 @@ class TestHybridSameDayMemoryRecall:
         ]
         assert len(matching) == 1
 
-        # Even if a same-day entry overlaps an already-persisted ChromaDB row, no duplicate is returned.
+        # Even if a same-day entry overlaps an already-persisted ChromaDB row (same stable ID),
+        # no duplicate is returned.
         dedup_hits = await store.search(
             VectorDBQuery(query="bandits on the bridge", top_k=5, current_simulation_time=600),
             daily_memories=[same_day],
         )
         matching_dedup = [m for m in dedup_hits if "Bandits crossed the north bridge" in m.content]
         assert len(matching_dedup) == 1
+
+    async def test_same_day_memory_without_formed_at_time_abstains_on_recency(self):
+        """Regression for R1 finding 2: formed_at_time=None must safely abstain in rank()."""
+        enc = _DeterministicEncoder()
+        pool = EmbeddingModelPool(max_replicas=1, factory=lambda _m, _d: enc)
+        store = VectorDBMemory(
+            collection_name=f"none_recency_{uuid.uuid4().hex[:8]}",
+            embedding_model="test-hybrid-model",
+            embedding_pool=pool,
+        )
+        store.add_memory(
+            content="Rain fell gently over the quiet meadow",
+            importance=3.0,
+            timestamp=100,
+        )
+        unstamped = FormedMemory.stamp(
+            NewMemory(
+                content="I forged a sharp steel sword at the blacksmith forge", importance=8.0
+            ),
+            StatusObservation(position=(10, 10), current_zone_id="zone_forge"),
+        )
+        assert unstamped.formed_at_time is None
+
+        hits = await store.search(
+            VectorDBQuery(
+                query="steel sword at the forge",
+                top_k=2,
+                current_simulation_time=500,
+                current_zone_id="zone_forge",
+                current_position=(10, 10),
+            ),
+            daily_memories=[unstamped],
+        )
+        assert len(hits) == 2
+        assert hits[0].id == unstamped.same_day_id
+        assert hits[0].timestamp is None
+
+    async def test_same_day_dedup_by_stable_id_preserves_distinct_identical_wording(self):
+        """Regression for R1 finding 3: identical wording at a new time/place is not hidden."""
+        enc = _DeterministicEncoder()
+        pool = EmbeddingModelPool(max_replicas=1, factory=lambda _m, _d: enc)
+        store = VectorDBMemory(
+            collection_name=f"id_dedup_{uuid.uuid4().hex[:8]}",
+            embedding_model="test-hybrid-model",
+            embedding_pool=pool,
+        )
+        older = store.add_memory(
+            content="The blacksmith forge glowed bright red",
+            importance=6.0,
+            timestamp=100,
+            location=(2, 2),
+            zone_id="zone_old_forge",
+        )
+        newer_same_day = FormedMemory.stamp(
+            NewMemory(content="The blacksmith forge glowed bright red", importance=7.0),
+            StatusObservation(position=(10, 10), current_zone_id="zone_forge"),
+            formed_at_time=450,
+        )
+
+        hits = await store.search(
+            VectorDBQuery(
+                query="blacksmith forge",
+                top_k=5,
+                current_simulation_time=460,
+                current_zone_id="zone_forge",
+                current_position=(10, 10),
+            ),
+            daily_memories=[newer_same_day],
+        )
+        returned_ids = {m.id for m in hits}
+        assert older.id in returned_ids
+        assert newer_same_day.same_day_id in returned_ids
 
 
 class TestChronologicalEventBufferAndWakeupDigest:

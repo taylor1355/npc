@@ -1,6 +1,6 @@
 """Memory retrieval node implementation"""
 
-import inspect
+from collections.abc import Sequence
 from typing import Protocol
 
 from mind.constants import DEFAULT_MEMORIES_PER_QUERY
@@ -31,7 +31,11 @@ def _collect_same_day_memories(state: PipelineState) -> list[FormedMemory]:
 class MemoryStoreProtocol(Protocol):
     """Protocol for memory storage backends"""
 
-    async def search(self, query: VectorDBQuery) -> list[Memory]:
+    async def search(
+        self,
+        query: VectorDBQuery,
+        daily_memories: Sequence[FormedMemory] | None = None,
+    ) -> list[Memory]:
         """Search for memories"""
         ...
 
@@ -53,19 +57,9 @@ class MemoryRetrievalNode(Node):
         # same weights, and so a per-mind override cannot be half-applied.
         self.weights = weights or RetrievalWeights()
 
-    def _supports_daily_memories(self) -> bool:
-        try:
-            params = inspect.signature(self.memory_store.search).parameters
-        except (TypeError, ValueError):
-            return False
-        return "daily_memories" in params or any(
-            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-        )
-
     async def process(self, state: PipelineState) -> PipelineState:
         """Retrieve memories using the queries in state"""
         same_day = _collect_same_day_memories(state)
-        pass_daily = bool(same_day) and self._supports_daily_memories()
 
         # Retrieve memories for each query
         all_memories = []
@@ -82,7 +76,7 @@ class MemoryRetrievalNode(Node):
                     state.observation.status.position if state.observation.status else None
                 ),
             )
-            if pass_daily:
+            if same_day:
                 results = await self.memory_store.search(query, daily_memories=same_day)
             else:
                 results = await self.memory_store.search(query)

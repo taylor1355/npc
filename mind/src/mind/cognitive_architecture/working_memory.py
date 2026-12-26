@@ -60,7 +60,12 @@ class FormedMemory(NewMemory):
     _same_day_id: str | None = PrivateAttr(default=None)
 
     def __eq__(self, other: object) -> bool:
-        """Compare on the formation record fields, ignoring private runtime caches."""
+        """Compare on the formation record fields, ignoring private runtime caches.
+
+        Note: two memories that differ only in ``formed_at_time`` (or cached
+        embedding / ``same_day_id``) compare equal, which affects ``in`` and
+        ``remove`` membership checks on ``daily_memories``.
+        """
         if type(self) is not type(other):
             return NotImplemented
         assert isinstance(other, FormedMemory)
