@@ -1,5 +1,6 @@
 """Simple memory store using ChromaDB for vector storage"""
 
+import asyncio
 import os
 import threading
 import time
@@ -10,6 +11,7 @@ from typing import Any
 
 import chromadb
 import numpy as np
+import torch
 from chromadb.errors import NotFoundError
 from pydantic import BaseModel, ConfigDict
 from sentence_transformers import SentenceTransformer
@@ -45,6 +47,16 @@ EMBEDDING_POOL_MAX_REPLICAS_ENV = "NPC_EMBEDDING_POOL_MAX_REPLICAS"
 EMBEDDING_POOL_SCALE_WAIT_ENV = "NPC_EMBEDDING_POOL_SCALE_WAIT_SECONDS"
 DEFAULT_EMBEDDING_POOL_MAX_REPLICAS = 1
 DEFAULT_EMBEDDING_POOL_SCALE_WAIT_SECONDS = 0.05
+
+# Intra-op CPU threads torch may use for one encode. Torch's own default is one per
+# core, which on a busy machine makes short-text encoding several times SLOWER: every
+# parallel region waits for its last thread to be scheduled (CE05 benchmark, 14 threads
+# under load: MiniLM 14 ms -> 532 ms, EmbeddingGemma 2 401 ms -> 1509 ms).
+EMBEDDING_THREADS_ENV = "MIND_EMBEDDING_THREADS"
+DEFAULT_EMBEDDING_THREADS = 2
+# Standard thread-count variables torch already honours. If the user set one, the
+# built-in default stays out of the way; an explicit MIND_EMBEDDING_THREADS still wins.
+_TORCH_THREAD_ENVS = ("OMP_NUM_THREADS", "MKL_NUM_THREADS")
 
 
 @dataclass
@@ -89,6 +101,27 @@ def _parse_non_negative_float_env(name: str, default: float) -> float:
         logger.warning(f"Invalid {name}={raw!r}; falling back to {default}")
         return default
     return max(0.0, parsed)
+
+
+def _embedding_thread_cap() -> int | None:
+    """Threads to cap torch at, or None to leave the user's own torch settings alone."""
+    if not os.environ.get(EMBEDDING_THREADS_ENV) and any(
+        os.environ.get(name) for name in _TORCH_THREAD_ENVS
+    ):
+        return None
+    return _parse_positive_int_env(EMBEDDING_THREADS_ENV, DEFAULT_EMBEDDING_THREADS)
+
+
+def _apply_embedding_thread_cap() -> None:
+    """Cap torch's intra-op threads for the CALLING thread.
+
+    Must run on the thread that encodes, not once at import: OpenMP keeps the limit per
+    thread, so a worker thread starts at one-per-core again even though
+    torch.get_num_threads() there already reports the capped value.
+    """
+    cap = _embedding_thread_cap()
+    if cap is not None:
+        torch.set_num_threads(cap)
 
 
 class EmbeddingModelPool:
@@ -260,6 +293,7 @@ class EmbeddingModelPool:
         show_progress_bar: bool = False,
     ) -> np.ndarray:
         """Encode text(s) using a locked pooled replica."""
+        _apply_embedding_thread_cap()
         with self.checkout(model_name, device=device) as encoder:
             if prompt is None:
                 return encoder.encode(texts, show_progress_bar=show_progress_bar)
@@ -485,6 +519,9 @@ class VectorDBMemory:
         Every embedding this store writes or queries goes through here, so a stored
         vector and a query vector can never disagree about the prefix, and concurrent
         calls serialize safely through the shared EmbeddingModelPool.
+
+        Blocks for the encode and any wait for a replica, so async code must run it in
+        a worker thread.
         """
         return self._embedding_pool.encode(
             self.embedding_model,
@@ -493,6 +530,17 @@ class VectorDBMemory:
             prompt=self._prompt,
             show_progress_bar=False,
         )
+
+    def _encode_for_search(
+        self, query_text: str, daily_memories: Sequence[FormedMemory]
+    ) -> np.ndarray:
+        """Embed a query, and cache vectors for any same-day memories lacking one."""
+        query_vec = np.asarray(self._encode(query_text), dtype=np.float32)
+        for daily in daily_memories:
+            if daily.cached_embedding(self.embedding_model) is None:
+                vector = np.asarray(self._encode(daily.content), dtype=np.float32)
+                daily.set_embedding(self.embedding_model, vector.tolist())
+        return query_vec
 
     def _open_collection(self, collection_name: str):
         """Open the named collection, guaranteeing its vectors came from self.embedding_model.
@@ -808,18 +856,24 @@ class VectorDBMemory:
         query: VectorDBQuery,
         daily_memories: Sequence[FormedMemory] | None = None,
     ) -> list[Memory]:
-        """Search consolidated memories and optional unconsolidated same-day memories."""
-        collection_count = self.collection.count()
+        """Search consolidated memories and optional unconsolidated same-day memories.
+
+        All encoding happens up front in one worker thread, so a slow or contended
+        encoder never blocks the event loop other minds share. Everything after it runs
+        without awaiting, so no other task can change the store between reading the
+        candidates and reinforcing them.
+        """
         # Same-day FormedMemory items carry no tags, so a tag-filtered query only
         # matches tagged rows in ChromaDB.
         unconsolidated = list(daily_memories) if daily_memories and not query.tags else []
 
-        if collection_count == 0 and not unconsolidated:
+        if not unconsolidated and self.collection.count() == 0:
             return []
 
-        # Generate query embedding
-        query_vec = np.asarray(self._encode(query.query), dtype=np.float32)
+        query_vec = await asyncio.to_thread(self._encode_for_search, query.query, unconsolidated)
         query_embedding = query_vec.tolist()
+        # Counted after the await: the store may have changed while encoding.
+        collection_count = self.collection.count()
 
         candidates: list[ScoredCandidate] = []
         persisted_ids: set[str] = set()
@@ -870,12 +924,9 @@ class VectorDBMemory:
                     continue
                 seen_daily_ids.add(daily_id)
 
-                cached = daily.cached_embedding(self.embedding_model)
-                if cached is None:
-                    daily_vec = np.asarray(self._encode(daily.content), dtype=np.float32)
-                    daily.set_embedding(self.embedding_model, daily_vec.tolist())
-                else:
-                    daily_vec = np.asarray(cached, dtype=np.float32)
+                daily_vec = np.asarray(
+                    daily.cached_embedding(self.embedding_model), dtype=np.float32
+                )
 
                 daily_meta = VectorDBMetadata(
                     importance=daily.importance,
