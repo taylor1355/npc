@@ -129,6 +129,18 @@ class TestDeepPrompt:
         )
 
 
+class TestTwoConversations:
+    async def test_the_newest_line_wins_whichever_conversation_it_is_in(self):
+        state = make_state(
+            histories={
+                "opened_first": [said("petra", "Six coins", timestamp=599)],
+                "opened_later": [said("dave", f"old-{i}", timestamp=500 + i) for i in range(9)],
+            }
+        )
+        assert "Petra: Six coins\n\nWrite" in await deep_prompt(state)
+        assert synthesize_tactical_queries(state) == ["Petra: Six coins"]
+
+
 class TestAffordanceQueries:
     def test_the_two_nearest_distinct_offers_are_searched_for(self):
         state = make_state(

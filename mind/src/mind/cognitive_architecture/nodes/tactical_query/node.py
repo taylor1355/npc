@@ -10,7 +10,11 @@ from collections.abc import Iterator
 
 from mind.cognitive_architecture.nodes.base import Node, entity_tag
 from mind.cognitive_architecture.nodes.memory_query.models import MAX_QUERIES
-from mind.cognitive_architecture.nodes.query_context import SOCIAL_INTERACTIONS, searchable_events
+from mind.cognitive_architecture.nodes.query_context import (
+    SOCIAL_INTERACTIONS,
+    searchable_events,
+    spoken_lines,
+)
 from mind.cognitive_architecture.observations import EntityData, MindEvent, Observation
 from mind.cognitive_architecture.state import PipelineState
 from mind.logging_config import get_logger
@@ -43,10 +47,9 @@ def _goal_phrase(state: PipelineState) -> str:
 
 def _heard_phrase(state: PipelineState) -> str:
     """The latest line someone else said in a live conversation."""
-    for messages in reversed(list(state.conversation_histories.values())):
-        for message in reversed(messages):
-            if not message.is_system and message.speaker_id != state.observation.entity_id:
-                return f"{message.speaker_name}: {message.message}"
+    for message in reversed(spoken_lines(state.conversation_histories)):
+        if message.speaker_id != state.observation.entity_id:
+            return f"{message.speaker_name}: {message.message}"
     return ""
 
 

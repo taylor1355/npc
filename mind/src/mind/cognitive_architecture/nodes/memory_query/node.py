@@ -6,7 +6,11 @@ from langchain_core.language_models import BaseChatModel
 from langchain_core.prompts import PromptTemplate
 
 from mind.cognitive_architecture.nodes.base import LLMNode, entity_tag
-from mind.cognitive_architecture.nodes.query_context import SOCIAL_INTERACTIONS, searchable_events
+from mind.cognitive_architecture.nodes.query_context import (
+    SOCIAL_INTERACTIONS,
+    searchable_events,
+    spoken_lines,
+)
 from mind.cognitive_architecture.observations import MindEvent, MindEventType
 from mind.cognitive_architecture.state import PipelineState
 from mind.logging_config import get_logger
@@ -37,10 +41,8 @@ def _format_moment(state: PipelineState) -> str:
     own_id = state.observation.entity_id
     lines = [
         f"{'You' if m.speaker_id == own_id else m.speaker_name}: {m.message}"
-        for messages in state.conversation_histories.values()
-        for m in messages
-        if not m.is_system
-    ][-MAX_TRANSCRIPT_LINES:]
+        for m in spoken_lines(state.conversation_histories)[-MAX_TRANSCRIPT_LINES:]
+    ]
     events = [
         str(event)
         for event in searchable_events(state.recent_events)
