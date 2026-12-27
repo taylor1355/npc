@@ -72,13 +72,13 @@ class TestQuerySynthesis:
             status=STATUS,
             goal={"active_goal": {"label": "Find food", "urgency": 0.8}},
             vision={"visible_entities": [entity("Berry Bush", 2)]},
-            events=[event(MindEventType.INTERACTION_FINISHED, interaction_name="harvest")],
+            events=[event(MindEventType.INTERACTION_CANCELED, interaction_name="harvest")],
             histories={"talk_1": [said("dave", "The bridge is out", 1)]},
         )
         assert synthesize_tactical_queries(state) == [
             "Find food",
             "Dave: The bridge is out",
-            "Interaction finished: harvest",
+            "Interaction canceled: harvest",
             "Berry Bush",
             "at The Hearth",
         ]
@@ -127,12 +127,12 @@ class TestQuerySynthesis:
     def test_bookkeeping_events_are_passed_over_for_the_last_real_one(self):
         state = make_state(
             events=[
-                event(MindEventType.INTERACTION_STARTED, interaction_name="cook"),
+                event(MindEventType.INTERACTION_CANCELED, interaction_name="cook"),
                 event(MindEventType.ACTION_CHOSEN, action="wait"),
                 event(MindEventType.INTERACTION_BID_PENDING, bid_id="bid_77"),
             ]
         )
-        assert synthesize_tactical_queries(state) == ["Interaction started: cook"]
+        assert synthesize_tactical_queries(state) == ["Interaction canceled: cook"]
 
     def test_long_text_is_bounded(self):
         state = make_state(histories={"t": [said("dave", "word " * 500, 1)]})

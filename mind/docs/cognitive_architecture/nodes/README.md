@@ -45,7 +45,8 @@ Node (automatic timing)
 
 ### Memory Nodes
 
-- **MemoryQueryNode** ([memory_query/node.py](../../../src/mind/cognitive_architecture/nodes/memory_query/node.py)) - Generates diverse semantic queries for memory retrieval
+- **MemoryQueryNode** ([memory_query/node.py](../../../src/mind/cognitive_architecture/nodes/memory_query/node.py)) - Generates diverse semantic queries for memory retrieval from working memory, the observation, the last few lines spoken and recent events
+- **TacticalQueryNode** ([tactical_query/node.py](../../../src/mind/cognitive_architecture/nodes/tactical_query/node.py)) - Replaces MemoryQueryNode on a tactical turn: builds the queries from the state with no LLM call, and asks for 3 memories per query instead of 2
 - **MemoryRetrievalNode** ([memory_retrieval/node.py](../../../src/mind/cognitive_architecture/nodes/memory_retrieval/node.py)) - Searches vector store and deduplicates results
 - **MemoryConsolidationNode** ([memory_consolidation/node.py](../../../src/mind/cognitive_architecture/nodes/memory_consolidation/node.py)) - Transfers daily memories to long-term storage
 

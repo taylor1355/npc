@@ -10,7 +10,8 @@ from collections.abc import Iterator
 
 from mind.cognitive_architecture.nodes.base import Node, entity_tag
 from mind.cognitive_architecture.nodes.memory_query.models import MAX_QUERIES
-from mind.cognitive_architecture.observations import MindEvent, MindEventType, Observation
+from mind.cognitive_architecture.nodes.query_context import SOCIAL_INTERACTIONS, searchable_events
+from mind.cognitive_architecture.observations import EntityData, MindEvent, Observation
 from mind.cognitive_architecture.state import PipelineState
 from mind.logging_config import get_logger
 
@@ -19,19 +20,8 @@ logger = get_logger()
 MAX_QUERY_ENTITIES = 3
 MAX_QUERY_CHARS = 200
 
-# Events whose rendering says what happened in words. The rest are left out: the mind's own
-# choices and bid bookkeeping would search for the machinery, and a conversation update
-# carries only an id (the heard line is read from the typed transcript instead).
-_QUERYABLE_EVENTS = frozenset(
-    {
-        MindEventType.DEED_PERCEIVED,
-        MindEventType.ERROR,
-        MindEventType.INTERACTION_BID_REJECTED,
-        MindEventType.INTERACTION_CANCELED,
-        MindEventType.INTERACTION_FINISHED,
-        MindEventType.INTERACTION_STARTED,
-    }
-)
+# Affordances searched for by description, taken from the nearest entities.
+MAX_QUERY_AFFORDANCES = 2
 
 
 def _goal_phrase(state: PipelineState) -> str:
@@ -61,20 +51,40 @@ def _heard_phrase(state: PipelineState) -> str:
 
 
 def _event_phrase(events: list[MindEvent]) -> str:
-    latest = next((e for e in reversed(events) if e.event_type in _QUERYABLE_EVENTS), None)
-    return str(latest) if latest is not None else ""
+    searchable = searchable_events(events)
+    return str(searchable[-1]) if searchable else ""
 
 
-def _entities_phrase(observation: Observation) -> str:
-    """The nearest visible things, by display name."""
+def _nearest_entities(observation: Observation) -> list[EntityData]:
     if observation.vision is None:
-        return ""
+        return []
     entities = list(observation.vision.visible_entities)
     if observation.status is not None:
         x, y = observation.status.position
         entities.sort(key=lambda e: max(abs(e.position[0] - x), abs(e.position[1] - y)))
-    names = dict.fromkeys(e.display_name.strip() for e in entities if e.display_name.strip())
-    return ", ".join(list(names)[:MAX_QUERY_ENTITIES])
+    return entities
+
+
+def _entities_phrase(observation: Observation) -> str:
+    """The nearest visible things, by display name."""
+    names = dict.fromkeys(e.display_name.strip() for e in _nearest_entities(observation))
+    return ", ".join([name for name in names if name][:MAX_QUERY_ENTITIES])
+
+
+def _affordance_phrases(observation: Observation) -> list[str]:
+    """What the nearest things offer to do, in the simulation's words ("Mend the fence").
+
+    Talking is left out: "Talk with Alice" repeats the name already searched for.
+    """
+    descriptions = (
+        interaction.get("description")
+        for entity in _nearest_entities(observation)[:MAX_QUERY_ENTITIES]
+        for name, interaction in entity.interactions.items()
+        if name not in SOCIAL_INTERACTIONS
+    )
+    # The payload is an unvalidated dict, so a description may be missing or not text.
+    distinct = dict.fromkeys(d.strip() for d in descriptions if isinstance(d, str) and d.strip())
+    return list(distinct)[:MAX_QUERY_AFFORDANCES]
 
 
 def _place_phrase(observation: Observation) -> str:
@@ -88,7 +98,8 @@ def _phrases(state: PipelineState) -> Iterator[str]:
     yield _event_phrase(state.recent_events)
     yield _entities_phrase(state.observation)
     yield _place_phrase(state.observation)
-    # Only reached for when the observation named nothing to search for.
+    yield from _affordance_phrases(state.observation)
+    # Last, so it is the first to go when the observation fills the budget.
     yield state.working_memory.situation_assessment
 
 

@@ -27,6 +27,7 @@ src/mind/
 │   ├── references.py                # Per-cycle [mN]/[pN] handles for reference parameters
 │   ├── nodes/                       # Processing nodes
 │   │   ├── base.py                  # Node & LLMNode base classes (caching, retry, prewarm)
+│   │   ├── query_context.py         # Which events either query step may search for
 │   │   ├── memory_query/            # Generate semantic search queries (deliberation="deep")
 │   │   │   ├── node.py
 │   │   │   ├── models.py
@@ -63,7 +64,7 @@ src/mind/
 
 `PipelineState.deliberation` selects between `"deep"` (default, 2 LLM calls) and `"tactical"` (opt-in fast-path, 1 LLM call):
 
-1. **Memory Query / Tactical Query** - `"deep"` calls `MemoryQueryNode` (LLM) to generate semantic search queries; `"tactical"` calls `TacticalQueryNode` (no LLM) to synthesize queries deterministically from active goal, recent speech/events, nearest visible entities, and zone.
+1. **Memory Query / Tactical Query** - `"deep"` calls `MemoryQueryNode` (LLM) to generate semantic search queries from working memory, the observation, the last few lines spoken and recent events; `"tactical"` calls `TacticalQueryNode` (no LLM) to synthesize queries deterministically from active goal, recent speech/events, nearest visible entities, zone, and what up to two nearby things offer to do. Tactical turns fetch 3 memories per query, deep turns 2.
 2. **Memory Retrieval** (no LLM) - ChromaDB vector search with deduplication (plus same-day recall).
 3. **Reflection** - One LLM call that updates WorkingMemory, forms new memories, AND
    chooses the action (merged from the former cognitive_update + action_selection

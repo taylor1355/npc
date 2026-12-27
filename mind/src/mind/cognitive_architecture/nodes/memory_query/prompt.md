@@ -11,7 +11,7 @@ Given the person's current working memory and observation, formulate 3 to 5 dive
 {working_memory}
 
 ### Current Observation
-{observation}
+{observation}{moment}
 
 The queries should:
 - Cover different associations the person would make
