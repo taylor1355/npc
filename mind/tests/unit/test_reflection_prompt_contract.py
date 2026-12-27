@@ -39,6 +39,7 @@ DYNAMIC_VARIABLES = {
     "dimension_calibration",
     "observation_text",
     "available_actions",
+    "brevity_instruction",
 }
 
 

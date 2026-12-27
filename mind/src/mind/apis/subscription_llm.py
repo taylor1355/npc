@@ -3,7 +3,7 @@
 Two chat models live here:
 
 - ``ClaudeSubscriptionChatModel`` sends each call through the headless Claude CLI
-  (``claude -p --output-format json``), which bills the subscription signed in under
+  (``claude -p``), which bills the subscription signed in under
   ``CLAUDE_CONFIG_DIR``. No API key is read, and any that is set is withheld from the
   child process so a call can never fall through to per-token API billing.
 - ``SupplyRoutedChatModel`` (``MIND_LLM_PROVIDER=auto``) decides per call: the
@@ -38,6 +38,7 @@ from langchain_core.runnables import Runnable, RunnableLambda
 from pydantic import BaseModel, PrivateAttr
 
 from mind import constants
+from mind.apis.warm_workers import WarmWorkerPool
 from mind.logging_config import get_logger
 
 logger = get_logger()
@@ -52,6 +53,11 @@ DEFAULT_SYSTEM_PROMPT = "Follow the user's instructions exactly and reply with o
 # Each call is a CLI process, so a village deciding at once must not fork without bound.
 MAX_CONCURRENT_CLI_CALLS = int(os.environ.get("MIND_CLAUDE_MAX_CALLS", "6"))
 _cli_slots = threading.BoundedSemaphore(MAX_CONCURRENT_CLI_CALLS)
+
+# Idle CLI processes kept ready (0 turns warming off), and how long one may wait unused.
+WARM_WORKERS = int(os.environ.get("MIND_CLAUDE_WARM_WORKERS", "2"))
+WARM_IDLE_SECONDS = float(os.environ.get("MIND_CLAUDE_WARM_IDLE_SECONDS", "300"))
+_warm_workers = WarmWorkerPool(WARM_WORKERS, WARM_IDLE_SECONDS)
 
 # Credentials and endpoints that would make the CLI bill something other than the
 # signed-in subscription.
@@ -179,6 +185,28 @@ def _system_prompt_file(text: str) -> str:
     return str(path)
 
 
+def _stdin_message(prompt: str) -> str:
+    """The prompt as one line of the CLI's streaming input.
+
+    Streaming because in text mode the CLI stops waiting for stdin after a few seconds,
+    which a worker started ahead of its call would always exceed.
+    """
+    message = {"role": "user", "content": [{"type": "text", "text": prompt}]}
+    return json.dumps({"type": "user", "message": message}) + "\n"
+
+
+def _result_payload(stdout: str) -> dict | None:
+    """The final ``result`` event of the CLI's streaming output, or None if there is none."""
+    for line in reversed(stdout.splitlines()):
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(event, dict) and event.get("type") == "result":
+            return event
+    return None
+
+
 def _strip_fences(text: str) -> str:
     """Drop a markdown fence around the whole reply; anything else is left alone."""
     stripped = text.strip()
@@ -263,7 +291,9 @@ class ClaudeSubscriptionChatModel(BaseChatModel):
         command = [
             find_claude_cli(),
             "-p",
-            "--output-format=json",
+            "--input-format=stream-json",
+            "--output-format=stream-json",
+            "--verbose",  # the CLI requires it for streaming output
             f"--model={self.model}",
             f"--effort={self.effort}",
             # A pure completion: no tools, project instructions, hooks, MCP or saved session.
@@ -277,43 +307,62 @@ class ClaudeSubscriptionChatModel(BaseChatModel):
             command.append(f"--json-schema={json.dumps(json_schema, separators=(',', ':'))}")
         return command
 
+    def _resolved_config_dir(self) -> str | None:
+        config_dir = self.config_dir or os.environ.get(CLAUDE_CONFIG_DIR_ENV)
+        # The CLI would create a missing directory and then report "not logged in".
+        if config_dir and not os.path.isdir(config_dir):
+            raise SubscriptionLLMError(f"{CLAUDE_CONFIG_DIR_ENV} does not exist: {config_dir}")
+        return config_dir
+
+    @staticmethod
+    def _spawn(command: list[str], config_dir: str | None) -> subprocess.Popen:
+        try:
+            return subprocess.Popen(
+                command,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=_child_environment(config_dir),
+                # Away from any repository whose settings the CLI would pick up.
+                cwd=tempfile.gettempdir(),
+                creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+            )
+        except OSError as error:
+            raise SubscriptionLLMError(f"Could not start the Claude CLI: {error}") from error
+
+    def prewarm(self, system_prompt: str) -> bool:
+        """Start a CLI process now for a coming call with this system prompt.
+
+        Blocks while it starts, and spends no quota. False when warming is turned off.
+        """
+        config_dir = self._resolved_config_dir()
+        command = self._command(system_prompt, None)
+        return _warm_workers.prewarm(
+            (config_dir, *command), lambda: self._spawn(command, config_dir)
+        )
+
     def _run_cli(
         self,
         messages: list[BaseMessage],
         json_schema: dict | None,
         on_start: Callable[[subprocess.Popen], None] = lambda process: None,
     ) -> AIMessage:
-        config_dir = self.config_dir or os.environ.get(CLAUDE_CONFIG_DIR_ENV)
-        # The CLI would create a missing directory and then report "not logged in".
-        if config_dir and not os.path.isdir(config_dir):
-            raise SubscriptionLLMError(f"{CLAUDE_CONFIG_DIR_ENV} does not exist: {config_dir}")
-
+        config_dir = self._resolved_config_dir()
         system_prompt, prompt = render_prompt(messages)
         command = self._command(system_prompt, json_schema)
         deadline = time.monotonic() + self.timeout
-        if not _cli_slots.acquire(timeout=self.timeout):
-            raise TimeoutError(f"No Claude CLI slot came free within {self.timeout:g} s")
-        try:
-            try:
-                process = subprocess.Popen(
-                    command,
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    env=_child_environment(config_dir),
-                    # Away from any repository whose settings the CLI would pick up.
-                    cwd=tempfile.gettempdir(),
-                    creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
-                )
-            except OSError as error:
-                raise SubscriptionLLMError(f"Could not start the Claude CLI: {error}") from error
+
+        def spawn() -> subprocess.Popen:
+            return self._spawn(command, config_dir)
+
+        def exchange(process: subprocess.Popen) -> tuple[str, str]:
             try:
                 on_start(process)
-                stdout, stderr = process.communicate(
-                    prompt, timeout=max(0.1, deadline - time.monotonic())
+                return process.communicate(
+                    _stdin_message(prompt), timeout=max(0.1, deadline - time.monotonic())
                 )
             except subprocess.TimeoutExpired as error:
                 raise TimeoutError(f"Claude CLI exceeded {self.timeout:g} s") from error
@@ -321,14 +370,24 @@ class ClaudeSubscriptionChatModel(BaseChatModel):
                 if process.poll() is None:
                     process.kill()
                     process.communicate()
+
+        if not _cli_slots.acquire(timeout=self.timeout):
+            raise TimeoutError(f"No Claude CLI slot came free within {self.timeout:g} s")
+        try:
+            warm = _warm_workers.take((config_dir, *command), spawn)
+            process = warm or spawn()
+            stdout, stderr = exchange(process)
+            payload = _result_payload(stdout)
+            if payload is None and warm is not None:
+                # It died while idle or on waking, which says nothing about this call.
+                logger.warning("A warm Claude CLI worker gave no reply; starting a fresh one")
+                process = spawn()
+                stdout, stderr = exchange(process)
+                payload = _result_payload(stdout)
         finally:
             _cli_slots.release()
 
-        try:
-            payload = json.loads(stdout)
-        except json.JSONDecodeError:
-            payload = None
-        if not isinstance(payload, dict):
+        if payload is None:
             detail = (stderr or stdout).strip()[:500]
             raise SubscriptionLLMError(f"Claude CLI exited {process.returncode}: {detail}")
         if payload.get("is_error") or process.returncode != 0:
@@ -603,15 +662,22 @@ class SupplyRoutedChatModel(BaseChatModel):
             self._pool, self._checked_at = pool, now
         return self._pool
 
+    def _claude(self, pool: ClaudePool) -> ClaudeSubscriptionChatModel:
+        return ClaudeSubscriptionChatModel(
+            model=claude_model_for(self.model),
+            config_dir=pool.config_dir,
+            timeout=self.timeout,
+        )
+
     def _subscription(self, pool: ClaudePool) -> ClaudeSubscriptionChatModel:
-        self._billed_model = (
-            llm := ClaudeSubscriptionChatModel(
-                model=claude_model_for(self.model),
-                config_dir=pool.config_dir,
-                timeout=self.timeout,
-            )
-        ).model_name
+        llm = self._claude(pool)
+        self._billed_model = llm.model_name
         return llm
+
+    def prewarm(self, system_prompt: str) -> bool:
+        """Warm the subscription if calls currently go there; OpenRouter has nothing to warm."""
+        pool = self._current_pool()
+        return pool is not None and self._claude(pool).prewarm(system_prompt)
 
     def _paid(self) -> BaseChatModel:
         if self._openrouter is None:

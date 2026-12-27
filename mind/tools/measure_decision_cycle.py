@@ -43,6 +43,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import re
 import statistics
 import subprocess
@@ -62,7 +63,10 @@ from tests.fixtures.measurement import (
 
 # LLM nodes per cycle. memory_retrieval makes no provider call, so a clean run
 # burns exactly this many round-trips per cycle; anything above it is retries.
-EXPECTED_MODEL_CALLS_PER_CYCLE = 2
+EXPECTED_MODEL_CALLS_PER_CYCLE = {"tactical": 1, "deep": 2}
+
+# About how long the last few steps of a walk give a worker to start.
+PREWARM_LEAD_SECONDS = 2.0
 
 
 def _git_prefix() -> list[str]:
@@ -77,7 +81,7 @@ def _git_prefix() -> list[str]:
     """
     repo_root = Path(__file__).resolve().parent.parent.parent
     marker = repo_root / ".git"
-    if not marker.is_file():
+    if os.name == "nt" or not marker.is_file():
         return ["git"]
     text = marker.read_text().strip()
     if not text.startswith("gitdir:"):
@@ -173,7 +177,19 @@ def _stats(values: list[float]) -> str:
     )
 
 
-def _report(records: list[dict], reps: int, scenario_count: int) -> None:
+def _print_latency(ok: list[dict]) -> None:
+    """Pipeline wall time over EVERY completed cycle: a retry is latency the player sees."""
+    seconds = sorted(r["telemetry"]["server_ms"] / 1000 for r in ok)
+    if seconds:
+        p95 = seconds[min(len(seconds) - 1, int(0.95 * len(seconds)))]
+        print(
+            f"\nlatency (all cycles, retries included): median={statistics.median(seconds):.2f}s  "
+            f"p95={p95:.2f}s  max={seconds[-1]:.2f}s  n={len(seconds)}"
+        )
+
+
+def _report(records: list[dict], reps: int, scenario_count: int, deliberation: str) -> None:
+    calls_per_cycle = EXPECTED_MODEL_CALLS_PER_CYCLE[deliberation]
     failed = [r for r in records if "failed" in r]
     ok = [r for r in records if "failed" not in r]
     metered = [r for r in ok if r["telemetry"]["provenance"] == "metered"]
@@ -203,9 +219,7 @@ def _report(records: list[dict], reps: int, scenario_count: int) -> None:
     # producing anything extra, so a mean over a mixed population is neither
     # figure. Publishing only the first hides the cognition; publishing only
     # the second hides the bill.
-    retry_free = [
-        r for r in metered if r["telemetry"]["model_calls"] == EXPECTED_MODEL_CALLS_PER_CYCLE
-    ]
+    retry_free = [r for r in metered if r["telemetry"]["model_calls"] == calls_per_cycle]
     retry_free_keys = {(r["scenario"], r["rep"]) for r in retry_free}
     fields = ("total_tokens", "prompt_tokens", "completion_tokens", "cached_prompt_tokens")
     for title, population in (
@@ -254,9 +268,11 @@ def _report(records: list[dict], reps: int, scenario_count: int) -> None:
 
     # --- Round-trip accounting ----------------------------------------------
     total_calls = sum(r["telemetry"]["model_calls"] for r in ok)
-    expected_calls = EXPECTED_MODEL_CALLS_PER_CYCLE * len(ok)
+    expected_calls = calls_per_cycle * len(ok)
     unreported_calls = sum(r["telemetry"]["unreported_calls"] for r in ok)
-    print(f"\nmodel_calls={total_calls} (expected {expected_calls} = 2 x {len(ok)} cycles)")
+    print(
+        f"\nmodel_calls={total_calls} (expected {expected_calls} = {calls_per_cycle} x {len(ok)} cycles)"
+    )
     if total_calls > expected_calls:
         print(
             f"  CONTAMINATED: {total_calls - expected_calls} extra round-trip(s) means retries "
@@ -264,8 +280,9 @@ def _report(records: list[dict], reps: int, scenario_count: int) -> None:
             f"means above are inflated for the affected node — read them as an upper bound."
         )
     elif total_calls < expected_calls:
-        print("  FEWER calls than cycles x 2 — a node did not run. Investigate before publishing.")
+        print("  FEWER calls than expected — a node did not run. Investigate before publishing.")
     print(f"unreported_calls={unreported_calls}")
+    _print_latency(ok)
 
     reporting = sum(1 for r in ok if r["telemetry"]["cache_reporting"])
     print(
@@ -320,7 +337,8 @@ def replay(path: str) -> int:
         f"REPLAY of {path}: commit={payload.get('commit')} ({payload.get('tree')})  "
         f"model={payload.get('model')}  reps={payload.get('reps')}"
     )
-    _report(records, payload.get("reps", 0), scenario_count)
+    # Dumps written before turns had a mode were all two-call cycles.
+    _report(records, payload.get("reps", 0), scenario_count, payload.get("deliberation", "deep"))
     return 0
 
 
@@ -332,7 +350,7 @@ async def run(args) -> int:
     structure: list[dict] = []
     header_printed = False
     for scenario in scenarios:
-        with TemporaryDirectory() as tmp:
+        with TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             mind = _build_mind(scenario, tmp, args.model)
             if not header_printed:
                 _print_header(args, mind, len(scenarios))
@@ -360,9 +378,12 @@ async def run(args) -> int:
         for scenario in scenarios:
             # Fresh store per repetition: a shared one lets rep 2 retrieve what
             # rep 1 wrote, so the reps stop being independent samples.
-            with TemporaryDirectory() as tmp:
+            with TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
                 mind = _build_mind(scenario, tmp, args.model)
-                state = mind.build_pipeline_state(scenario.observation)
+                state = mind.build_pipeline_state(scenario.observation, args.deliberation)
+                if args.prewarm:
+                    await asyncio.to_thread(mind.pipeline.prewarm)
+                    await asyncio.sleep(PREWARM_LEAD_SECONDS)
                 try:
                     result = await mind.pipeline.process(state)
                 except Exception as error:  # noqa: BLE001 - a failed cycle must be recorded, not raised
@@ -370,7 +391,7 @@ async def run(args) -> int:
                     records.append({"scenario": scenario.id, "rep": rep, "failed": repr(error)})
                     continue
 
-                telemetry = DecisionTelemetry.from_pipeline_state(result, mind.llm_model)
+                telemetry = DecisionTelemetry.from_pipeline_state(result, mind.billed_model)
                 records.append(
                     {
                         "scenario": scenario.id,
@@ -384,7 +405,7 @@ async def run(args) -> int:
                 )
             print(f"  ran {scenario.id} rep {rep}", file=sys.stderr)
 
-    _report(records, args.reps, len(scenarios))
+    _report(records, args.reps, len(scenarios), args.deliberation)
 
     if args.json:
         payload = {
@@ -392,6 +413,8 @@ async def run(args) -> int:
             "tree": _dirty(),
             "model": args.model,
             "reps": args.reps,
+            "deliberation": args.deliberation,
+            "prewarm": args.prewarm,
             "records": records,
         }
         with open(args.json, "w") as handle:
@@ -406,6 +429,14 @@ def main() -> None:
     parser.add_argument("--reps", type=int, default=3, help="repetitions per scenario")
     parser.add_argument(
         "--model", default=constants.DEFAULT_SMALL_MODEL, help="OpenRouter model slug"
+    )
+    parser.add_argument(
+        "--deliberation", choices=sorted(EXPECTED_MODEL_CALLS_PER_CYCLE), default="tactical"
+    )
+    parser.add_argument(
+        "--prewarm",
+        action="store_true",
+        help="pre-warm the provider before each cycle, as the game does on the walk up",
     )
     parser.add_argument("--json", help="write the raw per-cycle records here")
     parser.add_argument(

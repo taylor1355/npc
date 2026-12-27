@@ -186,6 +186,35 @@ class LLMNode(Node):
         model = getattr(self.llm, "model_name", None)
         return isinstance(model, str) and supports_cache_control(model)
 
+    def can_prewarm(self) -> bool:
+        """Whether a coming call would find anything ``prewarm`` got ready.
+
+        Needs the cache breakpoint: that is what makes the static prefix the system prompt
+        a process can be started with before the rest of the prompt is known.
+        """
+        return (
+            isinstance(self.llm, BaseChatModel)
+            and callable(getattr(self.llm, "prewarm", None))
+            and self._cache_breakpoint_enabled()
+        )
+
+    def prewarm(self) -> bool:
+        """Get the provider ready for this node's next call; True if it is.
+
+        Blocking, so call it off the event loop. Never raises: warming is only an
+        optimization, and the call itself reports whatever is really wrong.
+        """
+        if not self.can_prewarm():
+            return False
+        prewarm = getattr(self.llm, "prewarm", None)
+        if not callable(prewarm):
+            return False
+        try:
+            return bool(prewarm(self.static_prefix))
+        except Exception as error:  # noqa: BLE001 - see docstring
+            logger.warning(f"[{self.step_name}] Could not pre-warm the provider: {error}")
+            return False
+
     def _build_content(self, dynamic_text: str) -> str | list:
         """Assemble message content from the static prefix and dynamic suffix.
 

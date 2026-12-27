@@ -53,7 +53,7 @@ class TestCognitivePipelineIntegration:
         result = await pipeline.process(state)
 
         # Assert: Pipeline completed all nodes
-        assert "memory_query" in result.time_ms
+        assert "tactical_query" in result.time_ms
         assert "memory_retrieval" in result.time_ms
         assert "reflection" in result.time_ms
         assert all(t >= 0 for t in result.time_ms.values())
@@ -74,17 +74,17 @@ class TestCognitivePipelineIntegration:
         assert isinstance(result.chosen_action.parameters, dict)
 
         # Assert: Token tracking works
-        assert all(node in result.tokens_used for node in ["memory_query", "reflection"])
+        assert all(node in result.tokens_used for node in ["reflection"])
         assert all(u.total_tokens > 0 for u in result.tokens_used.values())
 
-        # Assert: A clean decision is exactly two round-trips (memory_query +
-        # reflection); more means retries fired, fewer means a step vanished.
+        # Assert: A clean decision is exactly one round-trip (reflection);
+        # more means retries fired, fewer means a step vanished.
         from mind.cognitive_architecture.state import StepTokenUsage
 
         folded = StepTokenUsage()
         for usage in result.tokens_used.values():
             folded = folded.merged_with(usage)
-        assert folded.model_calls == 2
+        assert folded.model_calls == 1
 
         # Assert: Daily memories have valid structure
         for mem in result.daily_memories:

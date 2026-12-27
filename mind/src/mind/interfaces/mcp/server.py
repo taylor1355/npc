@@ -18,6 +18,7 @@ from mind.cognitive_architecture.observations import (
     MindEventType,
     Observation,
 )
+from mind.cognitive_architecture.state import Deliberation
 from mind.constants import DEFAULT_MEMORY_STORAGE_PATH
 from mind.logging_config import get_logger
 
@@ -43,9 +44,9 @@ logger = get_logger()
 PROTOCOL_VERSION = 4
 
 # Whole-decision deadline. The per-call bound (LLM_REQUEST_TIMEOUT_SECONDS, 45 s)
-# limits ONE provider round-trip, not the decision: a decision is up to two LLM
-# nodes (memory_query, reflection), each retrying parse/validation failures up to
-# 3 attempts, so a stalled provider can legitimately hold a decision for
+# limits ONE provider round-trip, not the decision: a deep decision is two LLM
+# nodes (memory_query, reflection) and a tactical one is reflection alone, each
+# retrying parse/validation failures up to 3 attempts, so a stalled provider can legitimately hold a decision for
 # 2 nodes x 3 attempts x 45 s = 270 s. The game gives up on a decision at 60 s
 # (npc-simulation DEADLINE_SECONDS_DECIDE_ACTION), so without this the game's
 # deadline always fires first and the server keeps paying for work nobody will
@@ -409,6 +410,7 @@ class MCPServer:
             mind_id: str,
             observation: dict,
             events: list = None,
+            deliberation: Deliberation = "tactical",
             ctx: Context = None,
         ) -> dict:
             """Process observation from simulation and decide on an action
@@ -427,6 +429,8 @@ class MCPServer:
                 observation: Structured observation dict (will be validated to Observation
                     model); carries the entity_id FK the pipeline attributes work to.
                 events: List of mind events
+                deliberation: "tactical" (default) makes one LLM call. "deep" makes two,
+                    letting the model choose what to remember, and reflects at length.
 
             Returns:
                 dict with status, action, error_message, and request_id
@@ -510,7 +514,7 @@ class MCPServer:
                 # drifts. Built BEFORE recording the new deliberation snapshot so
                 # format_wakeup_delta_digest can compare against the previous
                 # deliberation's timestamp and location (CE04).
-                state = mind.build_pipeline_state(obs)
+                state = mind.build_pipeline_state(obs, deliberation)
 
                 # Remember when "now" was (and where the NPC stood), so consolidation
                 # can stamp written memories with real game time and the next wake-up
@@ -611,6 +615,33 @@ class MCPServer:
             except Exception:
                 logger.exception(f"[{request_id}] Unexpected error in decide_action for {mind_id}")
                 return _error_response(request_id, "Unexpected server error", telemetry=_spent())
+
+        @self.mcp.tool()
+        async def prewarm_mind(
+            mind_id: str,
+            ctx: Context = None,
+        ) -> MindInfoResponse:
+            """Get a mind's provider ready for a decision that is about to be asked for.
+
+            Call it a few steps before arrival at whatever will need the decision. It makes
+            no LLM call, changes nothing about the mind, and is safe to repeat or omit.
+
+            Returns "prewarmed" when the next decision will find a started worker,
+            "unsupported" when this provider has nothing to warm (or warming is turned
+            off or failed), and "not_found" for an unknown mind.
+
+            Args:
+                mind_id: Mind about to decide
+            """
+            mind = self.minds.get(mind_id)
+            if mind is None:
+                return MindInfoResponse(status="not_found", mind_id=mind_id)
+            warmed = await asyncio.to_thread(mind.pipeline.prewarm)
+            return MindInfoResponse(
+                status="prewarmed" if warmed else "unsupported",
+                mind_id=mind_id,
+                entity_id=mind.entity_id,
+            )
 
         @self.mcp.tool()
         async def consolidate_memories(

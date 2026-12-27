@@ -19,7 +19,7 @@ from mind.cognitive_architecture.observations import (
 )
 from mind.cognitive_architecture.pipeline import CognitivePipeline
 from mind.cognitive_architecture.remark_catalogue import RemarkCatalogue
-from mind.cognitive_architecture.state import PipelineState
+from mind.cognitive_architecture.state import Deliberation, PipelineState
 from mind.cognitive_architecture.working_memory import FormedMemory, WorkingMemory
 from mind.constants import CONSOLIDATION_TOKEN_CEILING_PER_DAY, GAME_MINUTES_PER_DAY
 from mind.interfaces.mcp.models import MindConfig
@@ -464,7 +464,9 @@ class Mind:
 
         return "\n".join(lines)
 
-    def build_pipeline_state(self, obs: Observation) -> PipelineState:
+    def build_pipeline_state(
+        self, obs: Observation, deliberation: Deliberation = "tactical"
+    ) -> PipelineState:
         """The state one decision cycle runs on.
 
         Extracted out of ``server.py::decide_action`` so that anything measuring
@@ -486,12 +488,14 @@ class Mind:
 
         Args:
             obs: This cycle's observation, already parsed and routed.
+            deliberation: "tactical" for one LLM call, "deep" for two.
 
         Returns:
             A PipelineState carrying every input field the pipeline reads.
         """
         state = PipelineState(
             observation=obs,
+            deliberation=deliberation,
             available_actions=obs.get_available_actions(
                 pending_incoming_bids=self.pending_incoming_bids
             ),
