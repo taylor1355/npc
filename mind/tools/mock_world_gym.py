@@ -1236,6 +1236,10 @@ TINS = ("Red tin", "Blue tin", "Green tin", "White tin")
 MULTI_DAY_ILLNESS_STEP = 13
 
 
+def tin_id(tin: str) -> str:
+    return tin.lower().replace(" ", "_") + "_001"
+
+
 def _multi_day_recall() -> Arc:
     """Told on day 1, needed on day 3, and nothing in between or on the day says it again."""
 
@@ -1314,13 +1318,25 @@ def _multi_day_recall() -> Arc:
         world.deed("Pip", "fell ill with a fever", [], role="perceiver")
 
     def recalls(run: MindRun) -> bool:
-        """The tin was in mind, out of long-term memory, by the time a tea was chosen."""
+        """Something an earlier day wrote about the tin came back before a tea was chosen.
+
+        Only earlier days count: a note made on the day that a green tin is on the shelf
+        names the tin without knowing what it is for.
+        """
+        earlier = [m for s in run.steps[:MULTI_DAY_ILLNESS_STEP] for m in s.memories]
+        earlier += [
+            insight
+            for night in run.nights
+            if night["after_step"] < MULTI_DAY_ILLNESS_STEP
+            for insight in night["insights"]
+        ]
+        lessons = {memory for memory in earlier if re.search(r"green", memory, re.IGNORECASE)}
         day = run.steps[MULTI_DAY_ILLNESS_STEP:]
         chosen = next(
             (i for i, s in enumerate(day) if s.does("interact_with", interaction_name="brew")),
             len(day),
         )
-        return any(re.search(r"green", m, re.I) for s in day[: chosen + 1] for m in s.retrieved)
+        return any(memory in lessons for step in day[: chosen + 1] for memory in step.retrieved)
 
     return Arc(
         "multi_day_recall",
@@ -1346,10 +1362,6 @@ def _multi_day_recall() -> Arc:
             "cures Pip (brews the green tin first)": lambda r: r["wren"].outcome == "cured",
         },
     )
-
-
-def tin_id(tin: str) -> str:
-    return tin.lower().replace(" ", "_") + "_001"
 
 
 ARCS: tuple[Arc, ...] = (

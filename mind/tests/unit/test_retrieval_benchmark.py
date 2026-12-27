@@ -15,7 +15,12 @@ from tools.retrieval_benchmark import (
     summarise,
     verdict,
 )
-from tools.retrieval_situations import DISTRACTORS, build_situations, memory_store_contents
+from tools.retrieval_situations import (
+    DISTRACTORS,
+    Situation,
+    build_situations,
+    memory_store_contents,
+)
 
 SITUATIONS = build_situations()
 
@@ -37,6 +42,11 @@ def row(arm: str, recalled: int, of: int = 20, **fields) -> Row:
 def test_there_are_thirty_distinct_labelled_situations():
     assert len({situation.id for situation in SITUATIONS}) == len(SITUATIONS) == 30
     assert all(2 <= len(situation.gold) <= 3 for situation in SITUATIONS)
+
+
+def test_a_situation_without_labels_is_refused():
+    with pytest.raises(ValueError, match="no labels"):
+        Situation(SITUATIONS[0].scenario, ())
 
 
 def test_no_memory_is_stored_twice():

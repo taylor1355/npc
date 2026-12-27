@@ -29,6 +29,10 @@ class Situation:
     # The memories that matter here, verbatim as stored.
     gold: tuple[str, ...]
 
+    def __post_init__(self) -> None:
+        if not self.gold:
+            raise ValueError(f"situation {self.scenario.id} has no labels, so no recall")
+
     @property
     def id(self) -> str:
         return self.scenario.id

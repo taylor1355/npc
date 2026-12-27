@@ -119,6 +119,18 @@ def test_the_recall_arc_turns_on_remembering_an_earlier_day():
     assert load_run(forgot["runs"][0]).outcome == "worsened"
 
 
+def test_noticing_the_tin_on_the_day_is_not_recalling_it():
+    record = play_recall_arc(True)
+    check = "retrieves it on day 3 before choosing a tea"
+    assert score(record)[check]
+
+    # The same retrieval, had nothing about the tin been written on an earlier day.
+    for step in record["runs"][0]["steps"][:MULTI_DAY_ILLNESS_STEP]:
+        step["memories"] = []
+
+    assert not score(record)[check]
+
+
 def test_every_mind_crosses_both_nights_of_the_recall_arc(played):
     """Even one that never goes to bed, so day 3 always rests on consolidated memory."""
     record = next(r for r in played[0] if r["arc"] == RECALL_ARC.id)
