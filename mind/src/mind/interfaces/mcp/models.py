@@ -1,6 +1,6 @@
 """MCP protocol models - requests, responses, configuration"""
 
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -199,10 +199,21 @@ class ConsolidationResponse(BaseModel):
     consolidated_count: int
 
 
-class MindInfoResponse(BaseModel):
-    """Create/cleanup result"""
+MindInfoStatus = Literal[
+    "created",
+    "released",
+    "relinked",
+    "forgotten",
+    "prewarmed",
+    "unsupported",
+    "not_found",
+]
 
-    status: str
+
+class MindInfoResponse(BaseModel):
+    """Create/cleanup/prewarm result"""
+
+    status: MindInfoStatus
     mind_id: str  # PK: the mind's own identifier
     entity_id: str | None = None  # FK: the driven entity (None for lifecycle ops like cleanup)
     message: str | None = None

@@ -1,6 +1,6 @@
 """Pipeline state for LangGraph cognitive architecture"""
 
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field
 
@@ -11,6 +11,11 @@ from .observations import ConversationMessage, ConversationPartner, MindEvent, O
 from .place_query import PlaceQueryRequest
 from .remark_catalogue import RemarkCatalogue
 from .working_memory import FormedMemory, WorkingMemory
+
+# How much thought a decision gets. "tactical" is one LLM call: memory queries are
+# synthesized from the observation and the reply is kept brief. "deep" adds an LLM call
+# that writes the queries, and asks for full-length reflection.
+Deliberation = Literal["tactical", "deep"]
 
 
 def merge_dicts(left: dict, right: dict) -> dict:
@@ -84,6 +89,7 @@ class PipelineState(BaseModel):
 
     # Input from simulation
     observation: Observation
+    deliberation: Deliberation = "deep"
     available_actions: list[AvailableAction] = Field(default_factory=list)
     personality_traits: list[str] = Field(default_factory=list)
     personality_dimensions: dict[str, float] = Field(default_factory=dict)

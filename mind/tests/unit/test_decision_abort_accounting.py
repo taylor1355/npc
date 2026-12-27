@@ -8,7 +8,8 @@ each provider round-trip settles, outside graph state, and the error branches fo
 
 These tests drive the real pipeline (real nodes, real ChromaDB store) with a scripted
 LLM, through the real MCP tool, so the claim that matters -- spend reaches the wire --
-is asserted at the wire.
+is asserted at the wire. Decisions here are ``deep``: the two-call path is the one where
+an earlier step's spend can be lost by a later step's failure.
 """
 
 import asyncio
@@ -120,7 +121,11 @@ async def _decide(server: MCPServer, observation: dict | None = None) -> dict:
     result = await asyncio.wait_for(
         server.mcp.call_tool(
             "decide_action",
-            {"mind_id": MIND_ID, "observation": observation or OBSERVATION},
+            {
+                "mind_id": MIND_ID,
+                "observation": observation or OBSERVATION,
+                "deliberation": "deep",
+            },
         ),
         5,
     )
@@ -280,7 +285,8 @@ class TestCancellation:
         with caplog.at_level(logging.WARNING):
             task = asyncio.ensure_future(
                 server.mcp.call_tool(
-                    "decide_action", {"mind_id": MIND_ID, "observation": OBSERVATION}
+                    "decide_action",
+                    {"mind_id": MIND_ID, "observation": OBSERVATION, "deliberation": "deep"},
                 )
             )
             await asyncio.wait_for(llm.in_flight.wait(), 5)
@@ -308,7 +314,8 @@ class TestCancellation:
             async with create_connected_server_and_client_session(server.mcp._mcp_server) as client:
                 call = asyncio.ensure_future(
                     client.call_tool(
-                        "decide_action", {"mind_id": MIND_ID, "observation": OBSERVATION}
+                        "decide_action",
+                        {"mind_id": MIND_ID, "observation": OBSERVATION, "deliberation": "deep"},
                     )
                 )
                 await asyncio.wait_for(llm.in_flight.wait(), 5)
@@ -356,7 +363,7 @@ class TestLedgerAgreesWithState:
         llm = ScriptedLLM([_reply(QUERY_JSON, total=90), _reply(REFLECTION_JSON, total=110)])
         server = await _make_server(monkeypatch, llm)
         mind = server.minds[MIND_ID]
-        state = mind.build_pipeline_state(Observation.model_validate(OBSERVATION))
+        state = mind.build_pipeline_state(Observation.model_validate(OBSERVATION), "deep")
 
         with recording_round_trips() as ledger:
             result = await mind.pipeline.process(state)

@@ -146,6 +146,6 @@ Produce the fields in the order given: the working-memory update first, then new
 {observation_text}
 
 ## Available Actions
-{available_actions}
+{available_actions}{brevity_instruction}
 
 Respond now with ONLY the JSON object described in "Output Format" above.

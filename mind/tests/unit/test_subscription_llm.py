@@ -35,6 +35,7 @@ from mind.apis.subscription_llm import (
     evaluate_supply,
     render_prompt,
 )
+from mind.apis.warm_workers import WarmWorkerPool
 from mind.cognitive_architecture.nodes.base import LLMNode
 from mind.cognitive_architecture.observations import Observation
 from mind.cognitive_architecture.state import PipelineState
@@ -56,9 +57,21 @@ with open(os.path.join(here, "reply.json"), encoding="utf-8") as handle:
 system = next(a.split("=", 1)[1] for a in sys.argv if a.startswith("--system-prompt-file="))
 with open(system, encoding="utf-8") as handle:
     system_text = handle.read()
+with open(os.path.join(here, "starts"), "a") as handle:
+    handle.write(f"{os.getpid()}\\n")
+if reply.get("die_idle"):
+    sys.exit(9)
+line = sys.stdin.buffer.readline().decode("utf-8")
+if not line:
+    sys.exit(0)
+message = json.loads(line)["message"]
+# A worker waits a while between starting and being asked: answer with the current reply.
+with open(os.path.join(here, "reply.json"), encoding="utf-8") as handle:
+    reply = json.load(handle)
 record = {
+    "pid": os.getpid(),
     "args": sys.argv[1:],
-    "stdin": sys.stdin.buffer.read().decode("utf-8"),
+    "stdin": message["content"][0]["text"],
     "system": system_text,
     "env": dict(os.environ),
 }
@@ -79,8 +92,9 @@ class FakeCli:
         (directory / "fake_claude.py").write_text(FAKE_CLI, encoding="utf-8")
 
     def replies(self, result="ok", *, sleep=0.0, code=0, **fields):
-        payload = {"is_error": False, "result": result, "usage": USAGE, **fields}
-        self.replies_raw(json.dumps(payload), sleep=sleep, code=code)
+        payload = {"type": "result", "is_error": False, "result": result, "usage": USAGE, **fields}
+        events = [{"type": "system", "subtype": "init"}, {"type": "assistant"}, payload]
+        self.replies_raw("\n".join(map(json.dumps, events)), sleep=sleep, code=code)
 
     def replies_raw(self, stdout, *, sleep=0.0, code=0, stderr=""):
         (self.directory / "reply.json").write_text(
@@ -91,6 +105,12 @@ class FakeCli:
     @property
     def call(self) -> dict:
         return json.loads((self.directory / "call.json").read_text(encoding="utf-8"))
+
+    @property
+    def starts(self) -> list[int]:
+        """The pid of every process started, whether or not it was ever asked anything."""
+        path = self.directory / "starts"
+        return [int(pid) for pid in path.read_text().split()] if path.exists() else []
 
     @property
     def was_called(self) -> bool:
@@ -125,7 +145,10 @@ def cli(tmp_path, monkeypatch):
 
     monkeypatch.setenv("MIND_CLAUDE_CLI", "claude")
     monkeypatch.setattr(ClaudeSubscriptionChatModel, "_command", command)
-    return fake
+    pool = WarmWorkerPool(size=2, idle_seconds=60)
+    monkeypatch.setattr(subscription_llm, "_warm_workers", pool)
+    yield fake
+    pool.close()
 
 
 class Queries(BaseModel):
@@ -221,6 +244,134 @@ class TestCliCall:
     def test_stop_sequences_are_refused(self, cli):
         with pytest.raises(ValueError, match="stop"):
             ClaudeSubscriptionChatModel().invoke("hi", stop=["x"])
+
+
+def eventually(condition, seconds=10.0):
+    deadline = time.monotonic() + seconds
+    while not condition():
+        assert time.monotonic() < deadline, "condition never became true"
+        time.sleep(0.02)
+
+
+class TestWarmWorkers:
+    PROMPT = [SystemMessage(content="RULES"), HumanMessage(content="hi")]
+
+    def warm(self, cli, llm, starts=1):
+        assert llm.prewarm("RULES") is True
+        eventually(lambda: len(cli.starts) == starts)
+
+    def test_a_call_uses_the_process_started_for_it(self, cli):
+        llm = ClaudeSubscriptionChatModel()
+        self.warm(cli, llm)
+        cli.replies("from the worker")
+
+        assert llm.invoke(self.PROMPT).content == "from the worker"
+        assert cli.call["pid"] == cli.starts[0]
+        assert cli.call["system"] == "RULES"
+
+    def test_a_worker_answers_once_so_no_context_carries_over(self, cli):
+        llm = ClaudeSubscriptionChatModel()
+        self.warm(cli, llm)
+        llm.invoke(self.PROMPT)
+        first = cli.call["pid"]
+        eventually(lambda: subscription_llm._warm_workers.idle_count() == 1)
+
+        llm.invoke(self.PROMPT)
+
+        assert cli.call["pid"] != first
+
+    def test_a_cold_call_leaves_nothing_running(self, cli):
+        ClaudeSubscriptionChatModel().invoke(self.PROMPT)
+        assert len(cli.starts) == 1
+        assert subscription_llm._warm_workers.idle_count() == 0
+
+    @pytest.mark.parametrize(
+        "other",
+        [
+            lambda tmp_path: (ClaudeSubscriptionChatModel(model="sonnet"), "RULES"),
+            lambda tmp_path: (ClaudeSubscriptionChatModel(config_dir=str(tmp_path)), "RULES"),
+            lambda tmp_path: (ClaudeSubscriptionChatModel(), "OTHER RULES"),
+        ],
+        ids=["model", "account", "system prompt"],
+    )
+    def test_a_worker_is_never_used_for_a_different_call(self, cli, tmp_path, other):
+        self.warm(cli, ClaudeSubscriptionChatModel())
+        llm, system = other(tmp_path)
+
+        llm.invoke([SystemMessage(content=system), HumanMessage(content="hi")])
+
+        assert cli.call["pid"] != cli.starts[0]
+        assert cli.call["system"] == system
+
+    def test_a_worker_that_died_idle_costs_nothing_but_a_cold_start(self, cli):
+        cli.replies_raw("", code=0)
+        reply = json.loads((cli.directory / "reply.json").read_text(encoding="utf-8"))
+        (cli.directory / "reply.json").write_text(json.dumps({**reply, "die_idle": True}))
+        llm = ClaudeSubscriptionChatModel()
+        self.warm(cli, llm)
+        cli.replies("fresh")
+
+        assert llm.invoke(self.PROMPT).content == "fresh"
+
+    def test_a_worker_that_gives_no_reply_is_retried_cold(self, cli, monkeypatch):
+        """Alive when taken, gone before answering: the race the liveness check cannot see."""
+        doomed = subprocess.Popen(
+            [sys.executable, "-c", "import sys; sys.stdin.readline(); sys.exit(1)"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        monkeypatch.setattr(subscription_llm._warm_workers, "take", lambda key, spawn: doomed)
+        cli.replies("fresh")
+
+        assert ClaudeSubscriptionChatModel().invoke(self.PROMPT).content == "fresh"
+
+    def test_a_hung_warm_worker_is_retried_cold_with_a_fresh_timeout(self, cli, monkeypatch):
+        """A warm worker that hangs on waking does not consume the cold retry's timeout."""
+        hung = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        monkeypatch.setattr(subscription_llm._warm_workers, "take", lambda key, spawn: hung)
+        monkeypatch.setattr(subscription_llm, "WARM_ATTEMPT_TIMEOUT_SECONDS", 0.3)
+        cli.replies("fresh after hang", sleep=0.2)
+
+        result = ClaudeSubscriptionChatModel(timeout=5.0).invoke(self.PROMPT)
+        assert result.content == "fresh after hang"
+        assert hung.poll() is not None
+
+    def test_an_error_reported_by_a_worker_is_not_retried(self, cli):
+        llm = ClaudeSubscriptionChatModel()
+        self.warm(cli, llm)
+        cli.replies("limit reached", is_error=True, code=1)
+
+        with pytest.raises(SubscriptionLLMError, match="limit reached"):
+            llm.invoke(self.PROMPT)
+        assert cli.call["pid"] == cli.starts[0]
+
+    async def test_cancelling_kills_a_warm_call_too(self, cli):
+        llm = ClaudeSubscriptionChatModel()
+        self.warm(cli, llm)
+        cli.replies(sleep=3)
+        task = asyncio.create_task(llm.ainvoke(self.PROMPT))
+        while not cli.was_called:
+            await asyncio.sleep(0.05)
+
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        await asyncio.sleep(3.5)
+        assert not cli.finished
+
+    def test_warming_turned_off_starts_nothing(self, cli, monkeypatch):
+        monkeypatch.setattr(subscription_llm, "_warm_workers", WarmWorkerPool(0, 60))
+        assert ClaudeSubscriptionChatModel().prewarm("RULES") is False
+        assert cli.starts == []
 
 
 class TestPromptRendering:
@@ -517,6 +668,15 @@ class TestAutoRouting:
         assert paid.calls == 0
         assert cli.call["env"]["CLAUDE_CONFIG_DIR"] == C1.config_dir
         assert router.billed_model == "claude-subscription/haiku"
+
+    def test_prewarming_follows_the_route(self, router, quota, cli):
+        assert router.prewarm("RULES") is False, "OpenRouter has nothing to warm"
+        assert cli.starts == []
+
+    def test_prewarming_an_abundant_account_claims_no_spend(self, router, quota, cli):
+        quota(c1=reading(1.0, 40, now=time.time()))
+        assert router.prewarm("RULES") is True
+        assert router.billed_model == constants.GEMINI_FLASH_LITE, "nothing was called yet"
 
     async def test_a_living_mind_follows_a_regime_change(
         self, router, paid, quota, cli, monkeypatch

@@ -53,6 +53,15 @@ CACHE_BREAKPOINT_MARKER = (
 )
 
 
+# Reply length is most of a decision's latency: this cut a Haiku reply from about 550
+# tokens to 360 and its median time from 4.1 s to 2.9 s (NPC-2616). Dynamic suffix only.
+TACTICAL_BREVITY_INSTRUCTION = (
+    "This is a quick tactical moment, not a long reflection. Keep each working-memory field "
+    "to one short sentence or at most two short list items, and add a new memory only if "
+    "something notable happened."
+)
+
+
 def _format_remark_catalogue(state: PipelineState) -> str:
     """The "Remarks You Can Name" block, or "" when no remark turn is possible.
 
@@ -202,6 +211,11 @@ class ReflectionNode(LLMNode):
                 recent_events=format_recent_events(state.recent_events),
                 observation_text=str(state.observation),
                 available_actions=actions_text,
+                brevity_instruction=(
+                    f"\n\n{TACTICAL_BREVITY_INSTRUCTION}"
+                    if state.deliberation == "tactical"
+                    else ""
+                ),
             ),
         )
 
