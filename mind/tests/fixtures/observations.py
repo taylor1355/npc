@@ -1046,17 +1046,23 @@ def create_conversation_events(start_time: int = 100) -> list[MindEvent]:
                 "participants": ["npc_alice", "npc_bob", "npc_dave"],
                 "conversation_history": [
                     {
+                        "id": "message_smith_1",
                         "speaker_id": "npc_bob",
+                        "speaker_name": "Bob",
                         "message": "Have you seen the smith today? I need a blade repaired.",
                         "timestamp": float(start_time + 7),
                     },
                     {
+                        "id": "message_smith_2",
                         "speaker_id": "npc_alice",
+                        "speaker_name": "Alice",
                         "message": "He was at the forge this morning, hammering away.",
                         "timestamp": float(start_time + 7),
                     },
                     {
+                        "id": "message_smith_3",
                         "speaker_id": "npc_dave",
+                        "speaker_name": "Dave",
                         "message": "I would not bother him before noon, he gets short with people.",
                         "timestamp": float(start_time + 8),
                     },

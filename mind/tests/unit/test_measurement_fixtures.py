@@ -16,6 +16,7 @@ no memory store) because every property under test is reached before either is
 touched.
 """
 
+from mind.cognitive_architecture.observations import MindEventType
 from mind.cognitive_architecture.state import PipelineState
 from mind.cognitive_architecture.working_memory import WorkingMemory
 from mind.interfaces.mcp.mind import (
@@ -90,6 +91,24 @@ def test_every_scenario_yields_a_populated_event_buffer():
             f"scenario {scenario.id} produced an EMPTY recent-events buffer; "
             f"any cycle measured from it understates the reflection prompt"
         )
+
+
+def test_every_conversation_in_a_buffer_reaches_the_transcript():
+    """A message missing a required field drops its WHOLE conversation, logging an
+    error but failing nothing, so the cycle is measured without a transcript."""
+    carrying = 0
+    for scenario in build_measurement_scenarios():
+        histories = _drive_one_cycle(scenario).conversation_histories
+        for event in scenario.events:
+            if event.event_type != MindEventType.INTERACTION_OBSERVATION:
+                continue
+            carrying += 1
+            sent = event.payload["conversation_history"]
+            heard = histories.get(event.payload["interaction_id"], [])
+            assert [m.message for m in heard] == [m["message"] for m in sent], (
+                f"scenario {scenario.id} lost its conversation"
+            )
+    assert carrying >= 2, "the matrix no longer carries the conversations this test is about"
 
 
 def test_every_scenario_offers_at_least_one_action():
