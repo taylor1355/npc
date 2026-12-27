@@ -55,8 +55,12 @@ MAX_CONCURRENT_CLI_CALLS = int(os.environ.get("MIND_CLAUDE_MAX_CALLS", "6"))
 _cli_slots = threading.BoundedSemaphore(MAX_CONCURRENT_CLI_CALLS)
 
 # Idle CLI processes kept ready (0 turns warming off), and how long one may wait unused.
+# Idle workers sit outside _cli_slots (they make no API calls), so total CLI child
+# processes are bounded by MAX_CONCURRENT_CLI_CALLS + WARM_WORKERS.
 WARM_WORKERS = int(os.environ.get("MIND_CLAUDE_WARM_WORKERS", "2"))
 WARM_IDLE_SECONDS = float(os.environ.get("MIND_CLAUDE_WARM_IDLE_SECONDS", "300"))
+# Upper bound for a warm worker attempt before retrying cold with a fresh timeout.
+WARM_ATTEMPT_TIMEOUT_SECONDS = float(os.environ.get("MIND_CLAUDE_WARM_TIMEOUT", "20"))
 _warm_workers = WarmWorkerPool(WARM_WORKERS, WARM_IDLE_SECONDS)
 
 # Credentials and endpoints that would make the CLI bill something other than the
@@ -353,19 +357,18 @@ class ClaudeSubscriptionChatModel(BaseChatModel):
         config_dir = self._resolved_config_dir()
         system_prompt, prompt = render_prompt(messages)
         command = self._command(system_prompt, json_schema)
-        deadline = time.monotonic() + self.timeout
 
         def spawn() -> subprocess.Popen:
             return self._spawn(command, config_dir)
 
-        def exchange(process: subprocess.Popen) -> tuple[str, str]:
+        def exchange(process: subprocess.Popen, timeout_seconds: float) -> tuple[str, str]:
             try:
                 on_start(process)
                 return process.communicate(
-                    _stdin_message(prompt), timeout=max(0.1, deadline - time.monotonic())
+                    _stdin_message(prompt), timeout=max(0.1, timeout_seconds)
                 )
             except subprocess.TimeoutExpired as error:
-                raise TimeoutError(f"Claude CLI exceeded {self.timeout:g} s") from error
+                raise TimeoutError(f"Claude CLI exceeded {timeout_seconds:g} s") from error
             finally:
                 if process.poll() is None:
                     process.kill()
@@ -375,14 +378,31 @@ class ClaudeSubscriptionChatModel(BaseChatModel):
             raise TimeoutError(f"No Claude CLI slot came free within {self.timeout:g} s")
         try:
             warm = _warm_workers.take((config_dir, *command), spawn)
-            process = warm or spawn()
-            stdout, stderr = exchange(process)
-            payload = _result_payload(stdout)
-            if payload is None and warm is not None:
-                # It died while idle or on waking, which says nothing about this call.
-                logger.warning("A warm Claude CLI worker gave no reply; starting a fresh one")
+            payload: dict | None = None
+            stdout = ""
+            stderr = ""
+            if warm is not None:
+                process = warm
+                try:
+                    stdout, stderr = exchange(
+                        process, min(self.timeout, WARM_ATTEMPT_TIMEOUT_SECONDS)
+                    )
+                    payload = _result_payload(stdout)
+                except TimeoutError:
+                    # A worker that sat idle may hang on waking; retry cold with a fresh budget.
+                    logger.warning("A warm Claude CLI worker timed out; starting a fresh one")
+                    payload = None
+                if payload is None:
+                    if not stderr and not stdout:
+                        logger.warning(
+                            "A warm Claude CLI worker gave no reply; starting a fresh one"
+                        )
+                    process = spawn()
+                    stdout, stderr = exchange(process, self.timeout)
+                    payload = _result_payload(stdout)
+            else:
                 process = spawn()
-                stdout, stderr = exchange(process)
+                stdout, stderr = exchange(process, self.timeout)
                 payload = _result_payload(stdout)
         finally:
             _cli_slots.release()

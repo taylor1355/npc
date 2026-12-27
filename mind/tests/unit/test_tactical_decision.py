@@ -262,17 +262,18 @@ class TestTools:
     async def call(server, tool, **arguments) -> dict:
         return json.loads((await server.mcp.call_tool(tool, arguments))[0].text)
 
-    async def test_decide_action_is_tactical_unless_asked_otherwise(self, server):
+    async def test_decide_action_defaults_to_deep_and_accepts_tactical(self, server):
         observation = {"entity_id": "wren", "current_simulation_time": 600}
 
         response = await self.call(server, "decide_action", mind_id="m", observation=observation)
         assert response["status"] == "success"
-        assert response["telemetry"]["model_calls"] == 1
+        assert response["telemetry"]["model_calls"] == 2
 
         response = await self.call(
-            server, "decide_action", mind_id="m", observation=observation, deliberation="deep"
+            server, "decide_action", mind_id="m", observation=observation, deliberation="tactical"
         )
-        assert response["telemetry"]["model_calls"] == 2
+        assert response["status"] == "success"
+        assert response["telemetry"]["model_calls"] == 1
 
     async def test_prewarm_mind_reports_what_happened(self, server):
         response = await self.call(server, "prewarm_mind", mind_id="m")

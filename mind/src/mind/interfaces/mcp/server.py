@@ -410,7 +410,7 @@ class MCPServer:
             mind_id: str,
             observation: dict,
             events: list = None,
-            deliberation: Deliberation = "tactical",
+            deliberation: Deliberation = "deep",
             ctx: Context = None,
         ) -> dict:
             """Process observation from simulation and decide on an action
@@ -429,8 +429,9 @@ class MCPServer:
                 observation: Structured observation dict (will be validated to Observation
                     model); carries the entity_id FK the pipeline attributes work to.
                 events: List of mind events
-                deliberation: "tactical" (default) makes one LLM call. "deep" makes two,
-                    letting the model choose what to remember, and reflects at length.
+                deliberation: "deep" (default) makes two LLM calls (model-written memory
+                    queries + full reflection). "tactical" synthesizes queries without an
+                    LLM call and asks for a brief single-call reflection.
 
             Returns:
                 dict with status, action, error_message, and request_id

@@ -314,6 +314,11 @@ class TestFullPipelineGarbageRun:
         decision the pipeline's downstream re-validation accepts."""
         mock_llm = AsyncMock()
         mock_llm.ainvoke.side_effect = [
+            # memory_query succeeds
+            AIMessage(
+                content='{"queries": ["the forge"]}',
+                usage_metadata={"input_tokens": 50, "output_tokens": 10, "total_tokens": 60},
+            ),
             # reflection burns all three attempts
             AIMessage(content="garbage 1"),
             AIMessage(content="garbage 2"),

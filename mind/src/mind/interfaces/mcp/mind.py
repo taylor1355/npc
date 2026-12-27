@@ -465,7 +465,7 @@ class Mind:
         return "\n".join(lines)
 
     def build_pipeline_state(
-        self, obs: Observation, deliberation: Deliberation = "tactical"
+        self, obs: Observation, deliberation: Deliberation = "deep"
     ) -> PipelineState:
         """The state one decision cycle runs on.
 

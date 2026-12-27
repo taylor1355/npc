@@ -431,7 +431,7 @@ def main() -> None:
         "--model", default=constants.DEFAULT_SMALL_MODEL, help="OpenRouter model slug"
     )
     parser.add_argument(
-        "--deliberation", choices=sorted(EXPECTED_MODEL_CALLS_PER_CYCLE), default="tactical"
+        "--deliberation", choices=sorted(EXPECTED_MODEL_CALLS_PER_CYCLE), default="deep"
     )
     parser.add_argument(
         "--prewarm",

@@ -327,6 +327,23 @@ class TestWarmWorkers:
 
         assert ClaudeSubscriptionChatModel().invoke(self.PROMPT).content == "fresh"
 
+    def test_a_hung_warm_worker_is_retried_cold_with_a_fresh_timeout(self, cli, monkeypatch):
+        """A warm worker that hangs on waking does not consume the cold retry's timeout."""
+        hung = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        monkeypatch.setattr(subscription_llm._warm_workers, "take", lambda key, spawn: hung)
+        monkeypatch.setattr(subscription_llm, "WARM_ATTEMPT_TIMEOUT_SECONDS", 0.3)
+        cli.replies("fresh after hang", sleep=0.2)
+
+        result = ClaudeSubscriptionChatModel(timeout=5.0).invoke(self.PROMPT)
+        assert result.content == "fresh after hang"
+        assert hung.poll() is not None
+
     def test_an_error_reported_by_a_worker_is_not_retried(self, cli):
         llm = ClaudeSubscriptionChatModel()
         self.warm(cli, llm)

@@ -42,7 +42,10 @@ class WarmWorkerPool:
     """At most ``size`` idle processes, each dropped after ``idle_seconds``.
 
     ``key`` identifies interchangeable workers: same command line, same account.
-    ``size`` 0 turns warming off. Thread-safe; processes are started outside the lock.
+    Each ``take()`` schedules one background replacement so consecutive decisions stay warm;
+    idle replacements spend no quota and expire after ``idle_seconds``. ``size`` 0
+    (``MIND_CLAUDE_WARM_WORKERS=0``) turns both warming and replacement off. Thread-safe;
+    processes are started outside the lock.
     """
 
     def __init__(self, size: int, idle_seconds: float):

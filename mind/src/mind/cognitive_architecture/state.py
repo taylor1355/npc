@@ -89,7 +89,7 @@ class PipelineState(BaseModel):
 
     # Input from simulation
     observation: Observation
-    deliberation: Deliberation = "tactical"
+    deliberation: Deliberation = "deep"
     available_actions: list[AvailableAction] = Field(default_factory=list)
     personality_traits: list[str] = Field(default_factory=list)
     personality_dimensions: dict[str, float] = Field(default_factory=dict)

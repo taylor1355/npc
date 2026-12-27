@@ -1467,7 +1467,7 @@ def render_report(payload: dict) -> str:
         f"| Cycles with a validation retry | {summary['cycles_retried']} "
         f"({summary['retry_rate']:.1%}) |",
         f"| Replies repaired without a retry | {repaired} |",
-        f"| Model calls | {summary['model_calls']} (clean = {summary['cycles']}) |",
+        f"| Model calls | {summary['model_calls']} (clean = {2 * summary['cycles']}) |",
         f"| Tokens | {summary['total_tokens']:,} ({summary['cached_tokens']:,} from cache) |",
         f"| Tokens per cycle | {summary['tokens_per_cycle']:,.0f} all, "
         f"{summary['tokens_per_clean_cycle']:,.0f} retry-free |",

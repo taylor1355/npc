@@ -44,6 +44,7 @@ class CognitivePipeline:
         # Build the graph
         self.graph = self._build_graph()
         self.chain = self.graph.compile()
+        self._prewarm_futures: set[asyncio.Future[bool]] = set()
 
     def _build_graph(self) -> StateGraph:
         """Build the LangGraph processing graph"""
@@ -73,13 +74,23 @@ class CognitivePipeline:
         """Get the provider ready for the next decision; True if it is. Blocking."""
         return self.reflection_node.prewarm()
 
+    def _on_prewarm_done(self, future: asyncio.Future[bool]) -> None:
+        self._prewarm_futures.discard(future)
+        if future.cancelled():
+            return
+        error = future.exception()
+        if error is not None:
+            logger.warning(f"Background pipeline prewarm failed: {error}")
+
     async def process(self, state: PipelineState) -> PipelineState:
         """Process an observation through the cognitive pipeline"""
         logger.debug(f"{entity_tag(state)} Pipeline starting ({state.deliberation})")
 
         # Overlaps process startup with memory work, and restores a pool that has gone idle.
         if self.reflection_node.can_prewarm():
-            asyncio.get_running_loop().run_in_executor(None, self.prewarm)
+            future = asyncio.get_running_loop().run_in_executor(None, self.prewarm)
+            self._prewarm_futures.add(future)
+            future.add_done_callback(self._on_prewarm_done)
 
         result_dict = await self.chain.ainvoke(state)
         # Convert LangGraph's AddableValuesDict back to our Pydantic model

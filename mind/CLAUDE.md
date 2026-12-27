@@ -26,11 +26,13 @@ src/mind/
 │   ├── working_memory.py            # WorkingMemory, NewMemory (shared models)
 │   ├── references.py                # Per-cycle [mN]/[pN] handles for reference parameters
 │   ├── nodes/                       # Processing nodes
-│   │   ├── base.py                  # Node & LLMNode base classes (caching, retry, salvage hook)
-│   │   ├── memory_query/            # Generate semantic search queries
+│   │   ├── base.py                  # Node & LLMNode base classes (caching, retry, prewarm)
+│   │   ├── memory_query/            # Generate semantic search queries (deliberation="deep")
 │   │   │   ├── node.py
 │   │   │   ├── models.py
 │   │   │   └── prompt.md
+│   │   ├── tactical_query/          # Deterministic query synthesis (deliberation="tactical")
+│   │   │   └── node.py
 │   │   ├── memory_retrieval/        # Vector search via ChromaDB
 │   │   │   └── node.py
 │   │   ├── reflection/              # Update working memory, form memories, choose action
@@ -51,6 +53,7 @@ src/mind/
 ├── apis/                            # LLM integration
 │   ├── langchain_llm.py             # get_llm(): provider switch (MIND_LLM_PROVIDER)
 │   ├── subscription_llm.py          # Claude subscription via headless `claude -p`
+│   ├── warm_workers.py              # Bounded idle CLI worker pool for pre-warming
 │   ├── llm_client.py                # Direct OpenAI client
 │   └── messages.py                  # Message utilities
 └── prompts/                         # Legacy prompt templates (archived)
@@ -58,12 +61,16 @@ src/mind/
 
 ### Cognitive Pipeline (3-step LangGraph)
 
-1. **Memory Query** - Generate semantic search queries from observations
-2. **Memory Retrieval** (no LLM) - ChromaDB vector search with deduplication
+`PipelineState.deliberation` selects between `"deep"` (default, 2 LLM calls) and `"tactical"` (opt-in fast-path, 1 LLM call):
+
+1. **Memory Query / Tactical Query** - `"deep"` calls `MemoryQueryNode` (LLM) to generate semantic search queries; `"tactical"` calls `TacticalQueryNode` (no LLM) to synthesize queries deterministically from active goal, recent speech/events, nearest visible entities, and zone.
+2. **Memory Retrieval** (no LLM) - ChromaDB vector search with deduplication (plus same-day recall).
 3. **Reflection** - One LLM call that updates WorkingMemory, forms new memories, AND
    chooses the action (merged from the former cognitive_update + action_selection
    pair, NPC-1319). Its prompt's static prefix (scaffold + world knowledge + format
    instructions) is served from the provider's prompt cache for allowlisted models.
+   `"tactical"` turns append a dynamic-suffix brevity instruction without perturbing
+   the cached static prefix.
 
 **Performance: 5,508 tokens per retry-free decision cycle** (mean over 9 clean
 cycles; median 5,436, range 4,810–6,120), measured live at commit `3a1a0f0` on
@@ -195,7 +202,8 @@ class WorkingMemory(BaseModel):
 ### Tools
 
 - **`create_mind(mind_id, entity_id, config)`** - Initialize a mind. `mind_id` (PK) keys the mind/memory collection, `entity_id` (FK) names the driven simulation entity, `config` (MindConfig) carries cognition-only settings (traits, seed memories, LLM/personality). `entity_id` is no longer a MindConfig field
-- **`decide_action(mind_id, observation, events)`** - Process structured observation + events → action dict
+- **`decide_action(mind_id, observation, events, deliberation="deep")`** - Process structured observation + events → action dict. `deliberation="deep"` (default) runs 2 LLM calls (`memory_query` + `reflection`); `deliberation="tactical"` runs 1 LLM call (`tactical_query` + brief `reflection`).
+- **`prewarm_mind(mind_id)`** - Pre-start a warm provider worker ahead of an upcoming `decide_action` (e.g. walk-time pre-warm); makes no LLM call and spends no quota → `prewarmed` | `unsupported` | `not_found`.
 - **`consolidate_memories(mind_id)`** - Transfer daily memories → long-term storage
 - **`cleanup_mind(mind_id)`** - Release the in-memory instance but **retain** its ChromaDB collection → `released`. Not a delete; `forget_mind` is
 - **`relink_mind(mind_id, entity_id, memory_storage_path=None)`** - Re-bind a mind to a (possibly new) entity, rehydrating from the retained collection when it is no longer resident → `relinked` | `not_found`

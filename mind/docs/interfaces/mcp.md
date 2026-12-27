@@ -12,7 +12,8 @@ MCP Server (server.py)
 │   └── minds: Dict[str, Mind] - Active mind instances
 ├── Tools (RPC methods)
 │   ├── create_mind - Initialize cognitive pipeline
-│   ├── decide_action - Process observation → action
+│   ├── decide_action - Process observation → action (deep or tactical)
+│   ├── prewarm_mind - Pre-start provider worker ahead of a decision
 │   ├── consolidate_memories - Daily → long-term
 │   ├── cleanup_mind - Release instance, RETAIN memory
 │   ├── relink_mind - Re-bind to an entity, rehydrating if needed
@@ -44,7 +45,7 @@ Encapsulates a single mind's state and cognitive pipeline.
 
 ## MCP Tools
 
-The server exposes six RPC methods for mind lifecycle and decision-making.
+The server exposes seven RPC methods for mind lifecycle, pre-warming, and decision-making.
 
 The three lifecycle-ending tools are deliberately distinct, and the difference is
 what happens to the persisted ChromaDB collection:
@@ -144,6 +145,7 @@ Processes a structured observation and recent events through the cognitive pipel
 - `mind_id`: Unique identifier for the mind
 - `observation`: Structured observation dict with entity status, needs, vision, and conversations
 - `events` (optional): List of MindEvent dicts with `timestamp`, `event_type`, and `payload` fields
+- `deliberation` (optional, default `"deep"`): `"deep"` runs 2 LLM calls (`memory_query` + full `reflection`); `"tactical"` synthesizes memory queries deterministically (`tactical_query`, no LLM) and runs a brief single-call `reflection`
 
 **Processing Flow:**
 1. Validates observation structure
@@ -275,6 +277,15 @@ remains three.
 deliberately not `0.0`, because a genuinely-zero wait is a real answer. Read
 occupancy from `active`/`cap` and treat a negative value as "no wait", never as a
 duration.
+
+### prewarm_mind
+
+Prepares a mind's provider ahead of an upcoming `decide_action` (for example, a few steps before arrival at a contested station or conversation partner). Makes no LLM call, spends no quota, does not mutate the mind, and is safe to repeat or omit.
+
+**Parameters:**
+- `mind_id`: Unique identifier for the mind about to decide
+
+**Status (`MindInfoResponse`):** `prewarmed` when a warm provider worker is ready for the next decision; `unsupported` when the provider has nothing to warm (or warming is disabled/failed); `not_found` for an unknown `mind_id`.
 
 ### consolidate_memories
 
