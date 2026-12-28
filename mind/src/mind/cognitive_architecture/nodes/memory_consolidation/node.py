@@ -92,7 +92,10 @@ class MemoryConsolidationNode(LLMNode):
 
     async def process(self, state: PipelineState) -> PipelineState:
         """Consolidate daily memories into long-term storage"""
-        memories = _merge_groups(state.daily_memories, _verbatim_groups(state.daily_memories))
+        survivors: dict[str, FormedMemory] = {}
+        memories = _merge_groups(
+            state.daily_memories, _verbatim_groups(state.daily_memories), survivors
+        )
         insights: list[Insight] = []
 
         considered = self._indexes_within_budget(memories, state)
@@ -111,7 +114,7 @@ class MemoryConsolidationNode(LLMNode):
                     [considered[n - 1] for n in set(group) if 1 <= n <= len(considered)]
                     for group in output.duplicates
                 ]
-                memories = _merge_groups(memories, groups)
+                memories = _merge_groups(memories, groups, survivors)
 
         # Place and position come from each memory's OWN formation stamp, never
         # from `state.observation` (NPC-1476). This node runs once per day over a
@@ -143,6 +146,16 @@ class MemoryConsolidationNode(LLMNode):
                 zone_id=None,
                 tags=[INSIGHT_TAG],
             )
+
+        # A decision already in flight holds these same objects in its copy of the day
+        # buffer. Answering to the stored survivor's id is what lets its recall see that a
+        # merged memory is already there. Only once every write has landed: after a failure
+        # the whole batch goes back in the buffer and must keep distinct ids.
+        for memory in state.daily_memories:
+            survivor = survivors.get(memory.same_day_id)
+            while survivor is not None:
+                memory.adopt_same_day_id(survivor)
+                survivor = survivors.get(memory.same_day_id)
 
         self.report = ConsolidationReport(
             memories_in=len(state.daily_memories),
@@ -230,10 +243,15 @@ def _formed_together(first: FormedMemory, second: FormedMemory) -> bool:
     return max(abs(here[0] - there[0]), abs(here[1] - there[1])) <= DEFAULT_SPATIAL_DECAY_CELLS
 
 
-def _merge_groups(memories: list[FormedMemory], groups: list[list[int]]) -> list[FormedMemory]:
+def _merge_groups(
+    memories: list[FormedMemory],
+    groups: list[list[int]],
+    survivors: dict[str, FormedMemory],
+) -> list[FormedMemory]:
     """Drop every group member that repeats a more important one formed in the same place.
 
-    The survivor keeps its own words, importance and formation stamp.
+    The survivor keeps its own words, importance and formation stamp, and is recorded in
+    ``survivors`` under the id of each memory dropped for it.
     """
     dropped: set[int] = set()
     for group in groups:
@@ -241,8 +259,13 @@ def _merge_groups(memories: list[FormedMemory], groups: list[list[int]]) -> list
         for index in sorted(group, key=lambda i: (-memories[i].importance, i)):
             if index in dropped:
                 continue
-            if any(_formed_together(memories[index], memories[other]) for other in kept):
-                dropped.add(index)
-            else:
+            survivor = next(
+                (other for other in kept if _formed_together(memories[index], memories[other])),
+                None,
+            )
+            if survivor is None:
                 kept.append(index)
+            else:
+                dropped.add(index)
+                survivors[memories[index].same_day_id] = memories[survivor]
     return [memory for index, memory in enumerate(memories) if index not in dropped]
