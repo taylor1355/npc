@@ -57,8 +57,11 @@ CACHE_BREAKPOINT_MARKER = (
 # tokens to 360 and its median time from 4.1 s to 2.9 s (NPC-2616). Dynamic suffix only.
 TACTICAL_BREVITY_INSTRUCTION = (
     "This is a quick tactical moment, not a long reflection. Keep each working-memory field "
-    "to one short sentence or at most two short list items, and add a new memory only if "
-    "something notable happened."
+    "to one short sentence or at most two short list items, but still store memories: when "
+    "the newest line or event tells you something (a fact, a request, where someone is "
+    "going) or something happens to a person you know, add one single-sentence memory of it "
+    "with the names and details. Earlier lines and events are already stored. Add nothing "
+    "for greetings, goodbyes, invitations to talk, or your own movements, waiting and plans."
 )
 
 
