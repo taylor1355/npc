@@ -59,6 +59,9 @@ EMBEDDING_MODEL_PROMPTS = {
 # Memory Configuration
 DEFAULT_MEMORY_STORAGE_PATH = "./chroma_db"
 DEFAULT_MEMORIES_PER_QUERY = 2
+# One more on a tactical turn, whose synthesized queries are blunter than model-written
+# ones, so the memory that matters more often ranks third. Costs no extra embedding.
+DEFAULT_TACTICAL_MEMORIES_PER_QUERY = 3
 
 # Memory Retrieval Scoring
 #

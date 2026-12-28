@@ -3,7 +3,7 @@
 from collections.abc import Sequence
 from typing import Protocol
 
-from mind.constants import DEFAULT_MEMORIES_PER_QUERY
+from mind.constants import DEFAULT_MEMORIES_PER_QUERY, DEFAULT_TACTICAL_MEMORIES_PER_QUERY
 from mind.logging_config import get_logger
 
 from ...memory import Memory
@@ -50,9 +50,11 @@ class MemoryRetrievalNode(Node):
         memory_store: MemoryStoreProtocol,
         memories_per_query: int = DEFAULT_MEMORIES_PER_QUERY,
         weights: RetrievalWeights | None = None,
+        tactical_memories_per_query: int = DEFAULT_TACTICAL_MEMORIES_PER_QUERY,
     ):
         self.memory_store = memory_store
         self.memories_per_query = memories_per_query
+        self.tactical_memories_per_query = tactical_memories_per_query
         # Resolved once at construction so every query in a cycle scores on the
         # same weights, and so a per-mind override cannot be half-applied.
         self.weights = weights or RetrievalWeights()
@@ -61,12 +63,18 @@ class MemoryRetrievalNode(Node):
         """Retrieve memories using the queries in state"""
         same_day = _collect_same_day_memories(state)
 
+        top_k = (
+            self.tactical_memories_per_query
+            if state.deliberation == "tactical"
+            else self.memories_per_query
+        )
+
         # Retrieve memories for each query
         all_memories = []
         for query_text in state.memory_queries:
             query = VectorDBQuery(
                 query=query_text,
-                top_k=self.memories_per_query,
+                top_k=top_k,
                 weights=self.weights,
                 current_simulation_time=state.observation.current_simulation_time,
                 current_zone_id=(
