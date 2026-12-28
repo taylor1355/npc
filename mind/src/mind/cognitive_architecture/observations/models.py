@@ -2223,11 +2223,13 @@ class EntityMemoryObservation(BaseModel):
     def render_summary(self) -> str:
         """What this NPC believes about things out of sight; "" when nothing to say.
 
-        Two sections, each absent when empty: containers whose contents it believes
-        it knows, and things it saw bare. Only rows carrying a ``contents`` or a
-        ``due_back`` belief render: the rest of the block is a planning input the simulation already scored, and rendering every memory
-        would spend per-cycle prompt budget on things the NPC has no reason to act
-        on. A row whose ``present`` is False is skipped too: an arrival found the
+        Two sections, each absent when empty: containers whose contents it believes it
+        knows, and things it saw bare.
+
+        Only rows carrying a ``contents`` or a ``due_back`` belief render: the rest of
+        the block is a planning input the simulation already scored, and rendering every
+        memory would spend per-cycle prompt budget on things the NPC has no reason to
+        act on. A row whose ``present`` is False is skipped too: an arrival found the
         thing gone, so what it once held is not a belief worth offering.
         """
         containers = []

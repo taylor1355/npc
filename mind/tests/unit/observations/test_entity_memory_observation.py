@@ -190,3 +190,21 @@ class TestDueBack:
         assert rendered.count("\n") == 1
         assert "a crock (ID: crock_1, last seen at [8, 5]): believed to hold 2 apple" in rendered
         assert "apple_1" not in rendered and "bare" not in rendered
+
+    def test_a_row_with_both_beliefs_shows_in_both_sections_containers_first(self):
+        row = wire_remembered_entity(
+            "crock_1",
+            "a crock",
+            (8, 5),
+            contents=wire_contents([("apple", 2)]),
+            due_back="soon",
+        )
+        block = EntityMemoryObservation.model_validate(wire_entity_memory_block([row]))
+
+        lines = block.render_summary().split("\n")
+
+        assert len(lines) == 4
+        assert lines[0].startswith("Containers you remember")
+        assert "believed to hold 2 apple" in lines[1]
+        assert lines[2].startswith("Things you saw bare")
+        assert lines[3].endswith("you expect more soon")
