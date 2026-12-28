@@ -13,6 +13,7 @@ an earlier step's spend can be lost by a later step's failure.
 """
 
 import asyncio
+import gc
 import json
 import logging
 import re
@@ -25,7 +26,7 @@ from mcp.shared.exceptions import McpError
 from mcp.shared.memory import create_connected_server_and_client_session
 
 from mind.apis.langchain_llm import get_local_llm
-from mind.cognitive_architecture.nodes.base import recording_round_trips
+from mind.cognitive_architecture.nodes.base import _cancelled_once, recording_round_trips
 from mind.cognitive_architecture.observations import Observation
 from mind.cognitive_architecture.state import PipelineState
 from mind.interfaces.mcp import server as server_module
@@ -396,7 +397,7 @@ def _completion_response(content: str) -> bytes:
 
 
 class TestCancelClosesTheProviderConnection:
-    """[NPC-2238] The provider bills a request for as long as it is left running."""
+    """[NPC-2238] A cancelled decision must not leave its provider request open."""
 
     @pytest.mark.parametrize("answered", [[], [QUERY_JSON]], ids=["memory_query", "reflection"])
     async def test_protocol_level_cancel_closes_the_socket(self, monkeypatch, answered):
@@ -430,6 +431,31 @@ async def _send_cancelled(client, request_id: int) -> None:
             )
         )
     )
+
+
+async def test_an_error_while_closing_a_cancelled_call_is_retrieved_and_logged(caplog):
+    in_flight = asyncio.Event()
+
+    async def fails_to_close():
+        in_flight.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            raise ConnectionError("close failed") from None
+
+    unretrieved: list[dict] = []
+    asyncio.get_running_loop().set_exception_handler(lambda _, context: unretrieved.append(context))
+    call = asyncio.ensure_future(_cancelled_once(fails_to_close()))
+    await in_flight.wait()
+    call.cancel()
+    with caplog.at_level(logging.WARNING), pytest.raises(asyncio.CancelledError):
+        await call
+    await asyncio.sleep(0)
+    del call
+    gc.collect()  # asyncio reports an unretrieved error when the task is collected
+
+    assert unretrieved == []
+    assert "close failed" in caplog.text
 
 
 def _in_flight_request_id(client) -> int:

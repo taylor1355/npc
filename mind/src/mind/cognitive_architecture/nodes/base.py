@@ -39,6 +39,13 @@ _round_trips: ContextVar[dict[str, StepTokenUsage] | None] = ContextVar("round_t
 _unwinding: set[asyncio.Task] = set()
 
 
+def _retire(task: asyncio.Task) -> None:
+    """Drop a cancelled call, retrieving any error it raised while closing."""
+    _unwinding.discard(task)
+    if not task.cancelled() and (error := task.exception()) is not None:
+        logger.warning(f"Cancelled provider call failed while closing: {error!r}")
+
+
 async def _cancelled_once(call: Coroutine[Any, Any, AIMessage]) -> AIMessage:
     """Await a provider call in its own task, so that it is cancelled exactly once.
 
@@ -56,7 +63,7 @@ async def _cancelled_once(call: Coroutine[Any, Any, AIMessage]) -> AIMessage:
     except asyncio.CancelledError:
         task.cancel()
         _unwinding.add(task)
-        task.add_done_callback(_unwinding.discard)
+        task.add_done_callback(_retire)
         await asyncio.wait({task})
         raise
 
