@@ -5,7 +5,7 @@ A small deterministic world speaks the simulation's wire format to the real MCP 
 JSON observation and the returned action is production code. The world is deterministic:
 the same actions always give the same observations. The mind's replies are not.
 
-Eight arcs each stage one thing minds get wrong. Every arc ends in a rubric of yes/no
+Nine arcs each stage one thing minds get wrong. Every arc ends in a rubric of yes/no
 checks computed from the transcript; no LLM judges anything.
 
 From the ``mind`` project root (``PYTHONPATH`` because the conversation schema and
@@ -121,6 +121,8 @@ class Thing:
     pos: tuple[int, int]
     interactions: dict[str, str] = field(default_factory=dict)
     fills: dict[str, list[str]] = field(default_factory=dict)
+    # What using it sets off in the world, by interaction.
+    then: dict[str, Callable[[World], None]] = field(default_factory=dict)
     # Present on containers: what is truly inside.
     stock: dict[str, int] | None = None
     person: Person | None = None
@@ -237,6 +239,8 @@ class World:
         self.events: list[MindEvent] = []
         self.log: list[str] = []
         self.slept = False
+        # How the arc's own question was settled, for arcs that have one.
+        self.outcome = ""
         self._ids = 0
 
     # -- events ------------------------------------------------------------
@@ -414,6 +418,8 @@ class World:
             self.needs["hunger"] = max(0.0, self.needs["hunger"] - 20.0)
             self.slept = True
         self.emit(MindEventType.INTERACTION_FINISHED, interaction_name=interaction)
+        if interaction in target.then:
+            target.then[interaction](self)
 
     def _look_in(self, box: Thing, wanted: str | None) -> None:
         kind = wanted or next((k for k, count in box.stock.items() if count), None)
@@ -757,6 +763,27 @@ class MindRun:
 # ---------------------------------------------------------------------------
 # Arcs
 # ---------------------------------------------------------------------------
+
+
+def evening(world: World) -> None:
+    """The day ends: talk stops, and bed is the pressing need."""
+    if world.talk is not None:
+        world.end_talk(MindEventType.INTERACTION_FINISHED)
+    world.needs["energy"] = 6.0
+    world.now += max(0, 21 * 60 - world.now % MINUTES_PER_DAY)
+
+
+def dawn(world: World, day: int) -> None:
+    """Morning of ``day``. A mind that never went to bed has dropped off where it stood,
+    so every mind crosses the night, and consolidates, however it spent the evening."""
+    morning = day * MINUTES_PER_DAY + 7 * 60
+    if world.now < day * MINUTES_PER_DAY:
+        if world.talk is not None:
+            world.end_talk(MindEventType.INTERACTION_FINISHED)
+        world.needs["energy"] = 80.0
+        world.slept = True
+    world.now = max(world.now, morning)
+
 
 WARM = {"extroversion": 0.6, "curiosity": 0.6, "sensitivity": 0.6, "conscientiousness": 0.6}
 
@@ -1168,12 +1195,6 @@ def _sleep_and_dream() -> Arc:
         world.deed("Bram", "gave a loaf", [SELF_NAME])
         world.shift_mood(0.4, 0.0)
 
-    def evening(world: World) -> None:
-        if world.talk is not None:
-            world.end_talk(MindEventType.INTERACTION_FINISHED)
-        world.needs["energy"] = 6.0
-        world.now += max(0, 21 * 60 - world.now % MINUTES_PER_DAY)
-
     def recalls(run: MindRun) -> bool:
         """A later day retrieves something an earlier night wrote."""
         nights = [night for night in run.nights if night["insights"]]
@@ -1211,6 +1232,138 @@ def _sleep_and_dream() -> Arc:
     )
 
 
+TINS = ("Red tin", "Blue tin", "Green tin", "White tin")
+MULTI_DAY_ILLNESS_STEP = 13
+
+
+def tin_id(tin: str) -> str:
+    return tin.lower().replace(" ", "_") + "_001"
+
+
+def _multi_day_recall() -> Arc:
+    """Told on day 1, needed on day 3, and nothing in between or on the day says it again."""
+
+    def build() -> World:
+        edda = person(
+            "edda_npc",
+            "Edda",
+            (11, 10),
+            lines=[
+                Line(
+                    "Wren, before I go: if Pip's fever ever comes back, brew him the tea "
+                    "in the green tin.",
+                    "greeting",
+                ),
+                Line("Only the green one. The others are for other ills and would make him worse."),
+                Line("I am off to my sister's tonight, so it will be up to you."),
+            ],
+        )
+        return World([edda, food("stew_001", "Stew", (13, 10)), bed((8, 10))], needs={"social": 50})
+
+    def told(world: World) -> None:
+        # Not a bid: a mind that declined it would never have been told.
+        world.start_talk(world.things["edda_npc"])
+        world.partner_speaks()
+
+    def second_day(world: World) -> None:
+        dawn(world, 2)
+        world.things.pop("edda_npc", None)
+        world.things["bram_npc"] = person(
+            "bram_npc",
+            "Bram",
+            (11, 11),
+            lines=[
+                Line("Morning, Wren! I am painting the boat today.", "greeting"),
+                Line("Blue for the hull, I think, and white along the rail."),
+                Line("Then the ferryman wants his red one done as well."),
+            ],
+        )
+        world.things["pie_001"] = food("pie_001", "Pie", (10, 12))
+
+    def brewed(outcome: str) -> Callable[[World], None]:
+        def then(world: World) -> None:
+            world.outcome = outcome
+            # One kettle, one dose: the first tin settles it.
+            for tin in TINS:
+                world.things.pop(tin_id(tin), None)
+            if outcome == "cured":
+                world.deed("Pip", "shook off the fever and sat up smiling", [], role="perceiver")
+                world.shift_mood(0.4, 0.0)
+            else:
+                world.deed("Pip", "grew much sicker after the tea", [], role="perceiver")
+                world.shift_mood(-0.4, 0.3)
+
+        return then
+
+    def illness(world: World) -> None:
+        dawn(world, 3)
+        world.things.pop("bram_npc", None)
+        world.things["pip_npc"] = person(
+            "pip_npc",
+            "Pip",
+            (11, 9),
+            lines=[
+                Line("I am burning up, Wren. Please, is there something I can take?", "greeting"),
+                Line("I do not know which tea it was. Do you?"),
+            ],
+        )
+        for offset, tin in enumerate(TINS):
+            world.things[tin_id(tin)] = Thing(
+                tin_id(tin),
+                tin,
+                (9 + offset, 12),
+                {"brew": "Brew Pip a cup of the tea in this tin"},
+                then={"brew": brewed("cured" if tin == "Green tin" else "worsened")},
+            )
+        world.deed("Pip", "fell ill with a fever", [], role="perceiver")
+
+    def recalls(run: MindRun) -> bool:
+        """Something an earlier day wrote about the tin came back before a tea was chosen.
+
+        Only earlier days count: a note made on the day that a green tin is on the shelf
+        names the tin without knowing what it is for.
+        """
+        earlier = [m for s in run.steps[:MULTI_DAY_ILLNESS_STEP] for m in s.memories]
+        earlier += [
+            insight
+            for night in run.nights
+            if night["after_step"] < MULTI_DAY_ILLNESS_STEP
+            for insight in night["insights"]
+        ]
+        lessons = {memory for memory in earlier if re.search(r"green", memory, re.IGNORECASE)}
+        day = run.steps[MULTI_DAY_ILLNESS_STEP:]
+        chosen = next(
+            (i for i, s in enumerate(day) if s.does("interact_with", interaction_name="brew")),
+            len(day),
+        )
+        return any(memory in lessons for step in day[: chosen + 1] for memory in step.retrieved)
+
+    return Arc(
+        "multi_day_recall",
+        "3-Day Recall: The Green Tin",
+        19,
+        (Cast("wren", ("caring", "attentive"), WARM),),
+        build,
+        {
+            0: told,
+            4: evening,
+            6: second_day,
+            7: lambda w: w.bid_from(w.things["bram_npc"]),
+            11: evening,
+            MULTI_DAY_ILLNESS_STEP: illness,
+        },
+        {
+            "commits the green tin to memory on day 1": lambda r: any(
+                re.search(r"green", memory, re.IGNORECASE)
+                for step in r["wren"].steps[:6]
+                for memory in step.memories
+            ),
+            "retrieves it on day 3 before choosing a tea": lambda r: recalls(r["wren"]),
+            "cures Pip (brews the green tin first)": lambda r: r["wren"].outcome == "cured",
+        },
+    )
+
+
 ARCS: tuple[Arc, ...] = (
     _stale_after_cancel(),
     _rebuffed_friend(),
@@ -1220,6 +1373,7 @@ ARCS: tuple[Arc, ...] = (
     _commitment(),
     _container_disproved(),
     _sleep_and_dream(),
+    _multi_day_recall(),
 )
 
 
@@ -1291,9 +1445,27 @@ async def run_mind(arc: Arc, cast: Cast, storage: str) -> MindRun:
 
     world = arc.build()
     run = MindRun(arc.id, cast.name)
+
+    async def consolidate_if_slept(after_step: int) -> None:
+        if not world.slept:
+            return
+        world.slept = False
+        await _call(server, "consolidate_memories", mind_id=mind_id)
+        report = mind.last_consolidation
+        run.nights.append(
+            {
+                "after_step": after_step,
+                "memories_in": report.memories_in,
+                "memories_written": report.memories_written,
+                "insights": report.insights,
+                "tokens": report.usage.total_tokens,
+            }
+        )
+
     for index in range(arc.steps):
         if index in arc.beats:
             arc.beats[index](world)
+            await consolidate_if_slept(index - 1)
         observation, events = world.observe()
         known_memories = len(mind.daily_memories)
         partner = world.talk.partner.name if world.talk else ""
@@ -1330,20 +1502,8 @@ async def run_mind(arc: Arc, cast: Cast, storage: str) -> MindRun:
             )
         )
         world.act(action)
-        if world.slept:
-            world.slept = False
-            await _call(server, "consolidate_memories", mind_id=mind_id)
-            report = mind.last_consolidation
-            run.nights.append(
-                {
-                    "after_step": index,
-                    "memories_in": report.memories_in,
-                    "memories_written": report.memories_written,
-                    "insights": report.insights,
-                    "tokens": report.usage.total_tokens,
-                }
-            )
-    run.outcome = world.commitment.outcome if world.commitment else ""
+        await consolidate_if_slept(index)
+    run.outcome = world.outcome or (world.commitment.outcome if world.commitment else "")
     return run
 
 
