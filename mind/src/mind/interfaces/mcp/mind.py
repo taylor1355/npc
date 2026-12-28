@@ -86,6 +86,10 @@ class Mind:
     # consolidation never has to guess them from whatever observation it runs
     # under (NPC-1476).
     daily_memories: list[FormedMemory] = field(default_factory=list)
+    # The batches consolidate() has taken out of daily_memories but not yet stored. The
+    # simulation consolidates on wake, so a decision can run while the LLM is still
+    # reflecting; without this the whole day would be unrecallable until it answered.
+    _consolidating: list[list[FormedMemory]] = field(default_factory=list, repr=False)
 
     # Conversation history aggregation (keyed by interaction_id)
     conversation_histories: dict[str, list[ConversationMessage]] = field(default_factory=dict)
@@ -254,6 +258,7 @@ class Mind:
         # Taken out of the mind before the first await: a decision may finish while the
         # LLM is thinking, and the memories it forms belong to the next consolidation.
         batch, self.daily_memories = self.daily_memories, []
+        self._consolidating.append(batch)
         node = MemoryConsolidationNode(
             self.memory_store,
             write_timestamp=timestamp,
@@ -277,6 +282,10 @@ class Mind:
             # Cancelled or the store failed: keep the memories for the next attempt.
             self.daily_memories = batch + self.daily_memories
             raise
+        finally:
+            # By identity: FormedMemory equality ignores its id, so two naps' batches
+            # can compare equal.
+            self._consolidating = [held for held in self._consolidating if held is not batch]
         self.last_consolidation = node.report
         self.consolidation_spend = (day, spent + node.report.usage.total_tokens)
         return len(batch)
@@ -516,7 +525,10 @@ class Mind:
             recent_events=self.event_buffer,
             wakeup_delta_digest=self.format_wakeup_delta_digest(obs),
             pending_incoming_bids=self.pending_incoming_bids,
-            same_day_memories=list(self.daily_memories),
+            same_day_memories=[
+                *(memory for batch in self._consolidating for memory in batch),
+                *self.daily_memories,
+            ],
         )
         for interaction_id in self._finished_conversation_ids:
             self.conversation_partners.pop(interaction_id, None)

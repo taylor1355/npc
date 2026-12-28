@@ -92,6 +92,10 @@ class FormedMemory(NewMemory):
             self._same_day_id = f"daily_{uuid4().hex[:12]}"
         return self._same_day_id
 
+    def adopt_same_day_id(self, survivor: "FormedMemory") -> None:
+        """Answer to the id of the memory this one was merged into."""
+        self._same_day_id = survivor.same_day_id
+
     def cached_embedding(self, model_name: str) -> list[float] | None:
         """Return the cached vector if it was produced by ``model_name``."""
         if self._embedding is not None and self._embedding_model == model_name:
