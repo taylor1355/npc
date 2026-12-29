@@ -14,7 +14,11 @@ import pytest
 from pydantic import ValidationError
 
 from mind.cognitive_architecture.observations import EntityMemoryObservation, Observation
-from tests.fixtures.observations import wire_entity_memory_block, wire_remembered_entity
+from tests.fixtures.observations import (
+    wire_contents,
+    wire_entity_memory_block,
+    wire_remembered_entity,
+)
 
 
 def _observation(entity_memory: dict) -> dict:
@@ -141,3 +145,66 @@ class TestEntityMemoryContract:
             EntityMemoryObservation.model_validate(wire_entity_memory_block([]))
 
         assert "contract_version" not in caplog.text
+
+
+class TestDueBack:
+    def test_field_round_trips_without_a_warning(self, caplog):
+        row = wire_remembered_entity("bush_1", "Berry Bush", (46, 6), due_back="soon")
+
+        with caplog.at_level(logging.WARNING):
+            block = EntityMemoryObservation.model_validate(wire_entity_memory_block([row]))
+
+        assert block.remembered[0].due_back == "soon"
+        again = EntityMemoryObservation.model_validate(block.model_dump(mode="json"))
+        assert again.remembered[0].due_back == "soon"
+        assert not caplog.records
+
+    def test_it_renders_in_plain_words(self):
+        row = wire_remembered_entity("bush_1", "Berry Bush", (46, 6), due_back="in about an hour")
+        block = EntityMemoryObservation.model_validate(wire_entity_memory_block([row]))
+
+        assert block.render_summary() == (
+            "Things with nothing to take when last seen (your estimate of when they will have more):\n"
+            "  - Berry Bush (ID: bush_1, last seen at [46, 6]): "
+            "nothing to take; you expect more in about an hour"
+        )
+
+    def test_a_thing_found_gone_is_not_rendered(self):
+        row = wire_remembered_entity(
+            "bush_1", "Berry Bush", (46, 6), present=False, due_back="soon"
+        )
+        block = EntityMemoryObservation.model_validate(wire_entity_memory_block([row]))
+
+        assert block.render_summary() == ""
+
+    def test_a_payload_without_it_renders_as_before(self):
+        crock = wire_remembered_entity(
+            "crock_1", "a crock", (8, 5), age=12, contents=wire_contents([("apple", 2)])
+        )
+        apple = wire_remembered_entity("apple_1", "an apple", (46, 6))
+        block = EntityMemoryObservation.model_validate(wire_entity_memory_block([crock, apple]))
+
+        rendered = block.render_summary()
+
+        assert rendered.startswith("Containers you remember (beliefs, may be out of date):\n")
+        assert rendered.count("\n") == 1
+        assert "a crock (ID: crock_1, last seen at [8, 5]): believed to hold 2 apple" in rendered
+        assert "apple_1" not in rendered and "bare" not in rendered
+
+    def test_a_row_with_both_beliefs_shows_in_both_sections_containers_first(self):
+        row = wire_remembered_entity(
+            "crock_1",
+            "a crock",
+            (8, 5),
+            contents=wire_contents([("apple", 2)]),
+            due_back="soon",
+        )
+        block = EntityMemoryObservation.model_validate(wire_entity_memory_block([row]))
+
+        lines = block.render_summary().split("\n")
+
+        assert len(lines) == 4
+        assert lines[0].startswith("Containers you remember")
+        assert "believed to hold 2 apple" in lines[1]
+        assert lines[2].startswith("Things with nothing to take")
+        assert lines[3].endswith("you expect more soon")

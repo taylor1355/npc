@@ -197,6 +197,7 @@ def wire_remembered_entity(
     present: bool = True,
     age: int = 0,
     contents: dict | None = None,
+    due_back: str = "",
 ) -> dict:
     """One ``entity_memory.remembered`` row, verbatim from the wire.
 
@@ -216,6 +217,9 @@ def wire_remembered_entity(
     # container never reached into is not a container believed empty.
     if contents is not None:
         row["contents"] = contents
+    # Likewise omitted unless the thing was seen bare and is still awaited.
+    if due_back:
+        row["due_back"] = due_back
     return row
 
 

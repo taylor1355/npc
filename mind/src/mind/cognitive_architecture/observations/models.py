@@ -2135,7 +2135,8 @@ class RememberedEntity(BaseModel):
     (``src/minds/observations/entity_memory_observation.gd``, NPC-1504) --
     ``entity_id`` / ``name`` / ``last_cell`` / ``present`` / ``age_minutes``, all
     five emitted on every row, plus an optional ``contents`` belief on containers
-    the NPC has reached into (NPC-2419). Deliberately NOT the scoring
+    the NPC has reached into (NPC-2419) and an optional ``due_back`` on a thing it
+    believes bare (NPC-2173). Deliberately NOT the scoring
     surface (confidence, expected yields, interaction names): those stay
     simulation-side on ``EntityDescriptor``.
 
@@ -2172,6 +2173,12 @@ class RememberedEntity(BaseModel):
     #: What it believes the thing holds. ``None`` = never reached into (the key is
     #: absent on the wire); an object with empty ``kinds`` = believed empty.
     contents: ContainerContents | None = None
+    #: On a thing believed to have nothing to take, when the NPC expects it to have more,
+    #: in the simulation's rough words (``CoarseSpan.until``: "soon", "in about an
+    #: hour"). The estimate of whoever saw it bare, this NPC or the one who told it,
+    #: not the thing's timer. "" (the key is absent on the wire) when it expects
+    #: nothing of the sort.
+    due_back: str = ""
 
 
 class EntityMemoryObservation(BaseModel):
@@ -2215,26 +2222,41 @@ class EntityMemoryObservation(BaseModel):
         return None
 
     def render_summary(self) -> str:
-        """Containers whose contents this NPC believes it knows; "" when none.
+        """What this NPC believes about things out of sight; "" when nothing to say.
 
-        Only rows carrying a ``contents`` belief render: the rest of the block is a
-        planning input the simulation already scored, and rendering every memory
-        would spend per-cycle prompt budget on things the NPC has no reason to act
-        on. A row whose ``present`` is False is skipped too: an arrival found the
-        container gone, so what it once held is not a belief worth offering.
+        Two sections, each absent when empty: containers whose contents it believes it
+        knows, and things it believes bare, by sight or by being told.
+
+        Only rows carrying a ``contents`` or a ``due_back`` belief render: the rest of
+        the block is a planning input the simulation already scored, and rendering every
+        memory would spend per-cycle prompt budget on things the NPC has no reason to
+        act on. A row whose ``present`` is False is skipped too: an arrival found the
+        thing gone, so what it once held is not a belief worth offering.
         """
-        lines = []
+        containers = []
+        bare = []
         for row in self.remembered:
-            if row.contents is None or not row.present:
+            if not row.present:
                 continue
             x, y = row.last_cell
-            lines.append(
+            head = (
                 f"  - {row.name or row.entity_id} (ID: {row.entity_id}, last seen at [{x}, {y}]): "
-                f"{row.contents.render_summary()}"
             )
-        if not lines:
-            return ""
-        return "Containers you remember (beliefs, may be out of date):\n" + "\n".join(lines)
+            if row.contents is not None:
+                containers.append(head + row.contents.render_summary())
+            if row.due_back:
+                bare.append(head + f"nothing to take; you expect more {row.due_back}")
+        sections = []
+        if containers:
+            sections.append(
+                "Containers you remember (beliefs, may be out of date):\n" + "\n".join(containers)
+            )
+        if bare:
+            sections.append(
+                "Things with nothing to take when last seen (your estimate of when they will have more):\n"
+                + "\n".join(bare)
+            )
+        return "\n".join(sections)
 
     @model_validator(mode="before")
     @classmethod
