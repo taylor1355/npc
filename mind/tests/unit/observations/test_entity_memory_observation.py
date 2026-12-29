@@ -164,7 +164,7 @@ class TestDueBack:
         block = EntityMemoryObservation.model_validate(wire_entity_memory_block([row]))
 
         assert block.render_summary() == (
-            "Things you saw bare (your own estimate of when they will have more):\n"
+            "Things with nothing to take when last seen (your estimate of when they will have more):\n"
             "  - Berry Bush (ID: bush_1, last seen at [46, 6]): "
             "nothing to take; you expect more in about an hour"
         )
@@ -206,5 +206,5 @@ class TestDueBack:
         assert len(lines) == 4
         assert lines[0].startswith("Containers you remember")
         assert "believed to hold 2 apple" in lines[1]
-        assert lines[2].startswith("Things you saw bare")
+        assert lines[2].startswith("Things with nothing to take")
         assert lines[3].endswith("you expect more soon")

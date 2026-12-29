@@ -2136,7 +2136,7 @@ class RememberedEntity(BaseModel):
     ``entity_id`` / ``name`` / ``last_cell`` / ``present`` / ``age_minutes``, all
     five emitted on every row, plus an optional ``contents`` belief on containers
     the NPC has reached into (NPC-2419) and an optional ``due_back`` on a thing it
-    saw bare (NPC-2173). Deliberately NOT the scoring
+    believes bare (NPC-2173). Deliberately NOT the scoring
     surface (confidence, expected yields, interaction names): those stay
     simulation-side on ``EntityDescriptor``.
 
@@ -2173,10 +2173,11 @@ class RememberedEntity(BaseModel):
     #: What it believes the thing holds. ``None`` = never reached into (the key is
     #: absent on the wire); an object with empty ``kinds`` = believed empty.
     contents: ContainerContents | None = None
-    #: On a thing seen with nothing to take, when the NPC expects it to have more,
+    #: On a thing believed to have nothing to take, when the NPC expects it to have more,
     #: in the simulation's rough words (``CoarseSpan.until``: "soon", "in about an
-    #: hour"). The NPC's own estimate, not the thing's timer. "" (the key is absent
-    #: on the wire) when it expects nothing of the sort.
+    #: hour"). The estimate of whoever saw it bare, this NPC or the one who told it,
+    #: not the thing's timer. "" (the key is absent on the wire) when it expects
+    #: nothing of the sort.
     due_back: str = ""
 
 
@@ -2224,7 +2225,7 @@ class EntityMemoryObservation(BaseModel):
         """What this NPC believes about things out of sight; "" when nothing to say.
 
         Two sections, each absent when empty: containers whose contents it believes it
-        knows, and things it saw bare.
+        knows, and things it believes bare, by sight or by being told.
 
         Only rows carrying a ``contents`` or a ``due_back`` belief render: the rest of
         the block is a planning input the simulation already scored, and rendering every
@@ -2252,7 +2253,7 @@ class EntityMemoryObservation(BaseModel):
             )
         if bare:
             sections.append(
-                "Things you saw bare (your own estimate of when they will have more):\n"
+                "Things with nothing to take when last seen (your estimate of when they will have more):\n"
                 + "\n".join(bare)
             )
         return "\n".join(sections)
