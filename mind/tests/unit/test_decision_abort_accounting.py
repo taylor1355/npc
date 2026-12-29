@@ -13,8 +13,10 @@ an earlier step's spend can be lost by a later step's failure.
 """
 
 import asyncio
+import gc
 import json
 import logging
+import re
 from dataclasses import dataclass, field
 
 import pytest
@@ -23,7 +25,8 @@ from mcp import types
 from mcp.shared.exceptions import McpError
 from mcp.shared.memory import create_connected_server_and_client_session
 
-from mind.cognitive_architecture.nodes.base import recording_round_trips
+from mind.apis.langchain_llm import get_local_llm
+from mind.cognitive_architecture.nodes.base import _cancelled_once, recording_round_trips
 from mind.cognitive_architecture.observations import Observation
 from mind.cognitive_architecture.state import PipelineState
 from mind.interfaces.mcp import server as server_module
@@ -304,9 +307,10 @@ class TestCancellation:
         assert "120 tokens" in line
 
     async def test_protocol_level_cancel_reaches_the_provider_call(self, monkeypatch, caplog):
-        """The falsifier for 'the game abandoning a decision stops the spend': a real
-        notifications/cancelled over a real client session, through fastmcp,
-        LangGraph, LLMNode, down to the awaited provider call."""
+        """A real notifications/cancelled over a real client session, through fastmcp,
+        LangGraph and LLMNode, raises CancelledError in the awaited provider call.
+        The scripted call holds no socket, so whether a connection is closed is
+        ``TestCancelClosesTheProviderConnection``'s claim."""
         llm = ScriptedLLM([_reply(QUERY_JSON, total=120), Hang()])
         server = await _make_server(monkeypatch, llm)
 
@@ -322,16 +326,7 @@ class TestCancellation:
                 # The SDK numbers client requests from 0: initialize is 0 and
                 # call_tool is the next request on the session.
                 request_id = _in_flight_request_id(client)
-                await client.send_notification(
-                    types.ClientNotification(
-                        types.CancelledNotification(
-                            method="notifications/cancelled",
-                            params=types.CancelledNotificationParams(
-                                requestId=request_id, reason="game abandoned the decision"
-                            ),
-                        )
-                    )
-                )
+                await _send_cancelled(client, request_id)
                 with pytest.raises(McpError):
                     await asyncio.wait_for(call, 5)
                 await asyncio.wait_for(_until(lambda: llm.cancelled), 1)
@@ -342,6 +337,125 @@ class TestCancellation:
             for r in caplog.records
             if r.levelno == logging.WARNING
         )
+
+
+class StubProvider:
+    """A loopback chat-completions endpoint: sends ``replies``, then never answers."""
+
+    def __init__(self, replies: list[str]):
+        self.replies = list(replies)
+        self.hanging = asyncio.Event()
+        self.closed = asyncio.Event()
+        self._writers: list[asyncio.StreamWriter] = []
+
+    async def __aenter__(self) -> str:
+        self._server = await asyncio.start_server(self._serve, "127.0.0.1", 0)
+        return f"http://127.0.0.1:{self._server.sockets[0].getsockname()[1]}/v1"
+
+    async def __aexit__(self, *exc) -> None:
+        self._server.close()
+        for writer in self._writers:
+            writer.close()
+
+    async def _serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        self._writers.append(writer)
+        try:
+            while True:
+                head = await reader.readuntil(b"\r\n\r\n")
+                length = int(re.search(rb"(?i)content-length: *(\d+)", head)[1])
+                await reader.readexactly(length)
+                if not self.replies:
+                    break
+                writer.write(_completion_response(self.replies.pop(0)))
+            self.hanging.set()
+            await reader.read(1)  # returns only when the client closes
+        except asyncio.IncompleteReadError:
+            return
+        except ConnectionError:
+            pass
+        self.closed.set()
+
+
+def _completion_response(content: str) -> bytes:
+    body = json.dumps(
+        {
+            "id": "stub",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "stub",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": content},
+                    "finish_reason": "stop",
+                }
+            ],
+        }
+    ).encode()
+    head = f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(body)}"
+    return head.encode() + b"\r\n\r\n" + body
+
+
+class TestCancelClosesTheProviderConnection:
+    """[NPC-2238] A cancelled decision must not leave its provider request open."""
+
+    @pytest.mark.parametrize("answered", [[], [QUERY_JSON]], ids=["memory_query", "reflection"])
+    async def test_protocol_level_cancel_closes_the_socket(self, monkeypatch, answered):
+        monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+        stub = StubProvider(answered)
+        async with stub as base_url:
+            llm = get_local_llm("stub", base_url=base_url, timeout=45)
+            server = await _make_server(monkeypatch, llm)
+            async with create_connected_server_and_client_session(server.mcp._mcp_server) as client:
+                call = asyncio.ensure_future(
+                    client.call_tool(
+                        "decide_action",
+                        {"mind_id": MIND_ID, "observation": OBSERVATION, "deliberation": "deep"},
+                    )
+                )
+                await asyncio.wait_for(stub.hanging.wait(), 10)
+                await _send_cancelled(client, _in_flight_request_id(client))
+                await asyncio.wait_for(stub.closed.wait(), 1)
+                with pytest.raises(McpError):
+                    await asyncio.wait_for(call, 5)
+
+
+async def _send_cancelled(client, request_id: int) -> None:
+    await client.send_notification(
+        types.ClientNotification(
+            types.CancelledNotification(
+                method="notifications/cancelled",
+                params=types.CancelledNotificationParams(
+                    requestId=request_id, reason="game abandoned the decision"
+                ),
+            )
+        )
+    )
+
+
+async def test_an_error_while_closing_a_cancelled_call_is_retrieved_and_logged(caplog):
+    in_flight = asyncio.Event()
+
+    async def fails_to_close():
+        in_flight.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            raise ConnectionError("close failed") from None
+
+    unretrieved: list[dict] = []
+    asyncio.get_running_loop().set_exception_handler(lambda _, context: unretrieved.append(context))
+    call = asyncio.ensure_future(_cancelled_once(fails_to_close()))
+    await in_flight.wait()
+    call.cancel()
+    with caplog.at_level(logging.WARNING), pytest.raises(asyncio.CancelledError):
+        await call
+    await asyncio.sleep(0)
+    del call
+    gc.collect()  # asyncio reports an unretrieved error when the task is collected
+
+    assert unretrieved == []
+    assert "close failed" in caplog.text
 
 
 def _in_flight_request_id(client) -> int:

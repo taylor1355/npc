@@ -200,6 +200,10 @@ additive and optional, so `PROTOCOL_VERSION` is unchanged.
 - When the client cancels the request (`notifications/cancelled`) the SDK cancels the
   handler task. The server logs a WARNING under the entity tag with the elapsed
   time and the spend so far, then re-raises; no response is sent for a cancelled request.
+- The SDK's cancel is an anyio scope, which re-cancels the handler task until it leaves.
+  `LLMNode._invoke` runs each provider call in its own task and cancels it once, so the
+  HTTP client can finish closing the connection. Whether the provider stops billing a
+  closed non-streaming request is the provider's behaviour, not the server's.
 
 **Event Types:** `INTERACTION_BID_REJECTED`, `INTERACTION_BID_RECEIVED`, `INTERACTION_STARTED`, `INTERACTION_FINISHED`, `INTERACTION_CANCELED`, `INTERACTION_OBSERVATION`, `ERROR`
 

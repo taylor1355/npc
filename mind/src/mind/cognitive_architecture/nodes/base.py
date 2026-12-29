@@ -1,11 +1,13 @@
 """Base utilities for pipeline nodes"""
 
+import asyncio
 import json
 import time
 from abc import ABC
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Coroutine, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from typing import Any
 
 from json_repair import loads as json_repair_loads
 from langchain_core.language_models import BaseChatModel
@@ -32,6 +34,38 @@ logger = get_logger()
 # the dict), so a write made inside a node is visible to the opener after the
 # node raised or was cancelled. None means no decision has opened a ledger.
 _round_trips: ContextVar[dict[str, StepTokenUsage] | None] = ContextVar("round_trips", default=None)
+
+# Provider calls still closing their connection; the loop holds tasks only weakly.
+_unwinding: set[asyncio.Task] = set()
+
+
+def _retire(task: asyncio.Task) -> None:
+    """Drop a cancelled call, retrieving any error it raised while closing."""
+    _unwinding.discard(task)
+    if not task.cancelled() and (error := task.exception()) is not None:
+        logger.warning(f"Cancelled provider call failed while closing: {error!r}")
+
+
+async def _cancelled_once(call: Coroutine[Any, Any, AIMessage]) -> AIMessage:
+    """Await a provider call in its own task, so that it is cancelled exactly once.
+
+    An MCP ``notifications/cancelled`` cancels an anyio scope, which re-cancels the
+    awaiting task on every loop turn until it leaves. LangChain awaits the provider
+    under ``asyncio.gather``, which forwards each of those to the call as a native
+    ``Task.cancel()``. httpcore closes the socket under an anyio shield, and a shield
+    cannot stop a native cancel, so the close is interrupted and the connection stays
+    open until the provider answers [NPC-2238]. A repeated cancel here interrupts
+    only the wait below, and the call finishes closing on its own.
+    """
+    task = asyncio.ensure_future(call)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        task.cancel()
+        _unwinding.add(task)
+        task.add_done_callback(_retire)
+        await asyncio.wait({task})
+        raise
 
 
 @contextmanager
@@ -389,7 +423,7 @@ class LLMNode(Node):
         counted too; it is always re-raised.
         """
         try:
-            response = await self.llm.ainvoke(messages)
+            response = await _cancelled_once(self.llm.ainvoke(messages))
         except BaseException:
             self._record(StepTokenUsage.unreported_call())
             raise
