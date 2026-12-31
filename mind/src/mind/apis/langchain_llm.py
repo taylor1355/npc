@@ -1,4 +1,4 @@
-"""LangChain LLM factory: OpenRouter by default, a Claude subscription on request"""
+"""LangChain LLM factory: local Ollama by default, Claude subscription or OpenRouter on request."""
 
 import os
 
@@ -16,6 +16,7 @@ class LangChainModel:
     lands in one place and cannot leave half the project on a retired model.
     """
 
+    CLAUDE_HAIKU = constants.CLAUDE_HAIKU
     CLAUDE_SONNET = constants.SONNET
     GEMINI_FLASH = constants.GEMINI_FLASH
     GEMINI_FLASH_LITE = constants.GEMINI_FLASH_LITE
@@ -50,15 +51,18 @@ def supports_cache_control(model: str) -> bool:
 
 # Which backend get_llm builds. Read per call, not at import.
 LLM_PROVIDER_ENV = "MIND_LLM_PROVIDER"
+PROVIDER_LOCAL = "local"
 PROVIDER_OPENROUTER = "openrouter"
 PROVIDER_CLAUDE_SUBSCRIPTION = "claude_subscription"
 PROVIDER_AUTO = "auto"
-LLM_PROVIDERS = (PROVIDER_OPENROUTER, PROVIDER_CLAUDE_SUBSCRIPTION, PROVIDER_AUTO)
+LLM_PROVIDERS = (PROVIDER_LOCAL, PROVIDER_OPENROUTER, PROVIDER_CLAUDE_SUBSCRIPTION, PROVIDER_AUTO)
+
+ALLOW_PAID_ENV = "MIND_ALLOW_PAID"
 
 
 def llm_provider() -> str:
     """The configured provider; a misspelt one raises instead of quietly spending money."""
-    provider = os.environ.get(LLM_PROVIDER_ENV, "").strip().lower() or PROVIDER_OPENROUTER
+    provider = os.environ.get(LLM_PROVIDER_ENV, "").strip().lower() or PROVIDER_LOCAL
     if provider not in LLM_PROVIDERS:
         raise ValueError(
             f"{LLM_PROVIDER_ENV}={provider!r} is not one of {', '.join(LLM_PROVIDERS)}"
@@ -66,31 +70,47 @@ def llm_provider() -> str:
     return provider
 
 
-def get_llm(model: str, temperature: float = 0) -> BaseChatModel:
-    """Get a configured LangChain LLM from the provider ``MIND_LLM_PROVIDER`` names
+def _require_allow_paid(provider: str) -> None:
+    if os.environ.get(ALLOW_PAID_ENV, "").strip() != "1":
+        raise PermissionError(
+            f"MIND_LLM_PROVIDER={provider!r} uses metered OpenRouter calls. "
+            f"Set {ALLOW_PAID_ENV}=1 (or pass --allow-paid) to confirm."
+        )
 
-    ``openrouter`` (default) pays per token. ``claude_subscription`` runs on the Claude
-    subscription signed in under ``CLAUDE_CONFIG_DIR`` and needs no OpenRouter key.
-    ``auto`` uses the subscription while its quota is abundant and OpenRouter otherwise.
+
+def get_llm(model: str, temperature: float = 0) -> BaseChatModel:
+    """Get a configured LangChain LLM from the provider ``MIND_LLM_PROVIDER`` names.
+
+    ``local`` (default) runs against a local OpenAI-compatible server (Ollama) and
+    needs no API key or metered spend. ``claude_subscription`` runs on the Claude
+    subscription signed in under ``CLAUDE_CONFIG_DIR``. ``openrouter`` and ``auto``
+    use metered OpenRouter calls and require ``MIND_ALLOW_PAID=1``.
 
     Args:
-        model: Model identifier (use LangChainModel constants). The subscription maps it
-            to a Claude model; see ``subscription_llm.claude_model_for``.
+        model: Model identifier (use LangChainModel constants). The local provider
+            resolves it via ``MIND_LOCAL_MODEL``; the subscription maps it to a Claude
+            model; see ``subscription_llm.claude_model_for``.
         temperature: Sampling temperature (0.0 to 1.0), default 0 for deterministic
-            output. OpenRouter only: the Claude CLI has no such control.
+            output. OpenRouter and local only: the Claude CLI has no such control.
 
     Returns:
-        A chat model bounded by LLM_REQUEST_TIMEOUT_SECONDS with client-level retry
-        disabled — see the constants above for why both are explicit rather than left
-        to defaults.
-
-    Example:
-        >>> from mind.apis.langchain_llm import get_llm, LangChainModel
-        >>> llm = get_llm(LangChainModel.CLAUDE_SONNET)
-        >>> response = llm.invoke("Hello!")
+        A chat model with client-level retry disabled, bounded by
+        LOCAL_LLM_REQUEST_TIMEOUT_SECONDS for ``local`` and
+        LLM_REQUEST_TIMEOUT_SECONDS for remote providers — see the constants
+        above for why both are explicit rather than left to defaults.
     """
     provider = llm_provider()
+
+    if provider == PROVIDER_LOCAL:
+        local_model = os.environ.get("MIND_LOCAL_MODEL") or constants.DEFAULT_LOCAL_MODEL
+        base_url = os.environ.get("MIND_LOCAL_BASE_URL", "").strip() or OLLAMA_DEFAULT_BASE_URL
+        reasoning = os.environ.get("MIND_LOCAL_REASONING_EFFORT") or None
+        return get_local_llm(
+            local_model, base_url=base_url, temperature=temperature, reasoning_effort=reasoning
+        )
+
     if provider == PROVIDER_OPENROUTER:
+        _require_allow_paid(provider)
         return _get_openrouter_llm(model, temperature)
 
     from mind.apis.subscription_llm import (
@@ -103,6 +123,8 @@ def get_llm(model: str, temperature: float = 0) -> BaseChatModel:
         return ClaudeSubscriptionChatModel(
             model=claude_model_for(model), timeout=LLM_REQUEST_TIMEOUT_SECONDS
         )
+
+    _require_allow_paid(provider)
     return SupplyRoutedChatModel(
         model=model,
         openrouter_factory=lambda: _get_openrouter_llm(model, temperature),
@@ -156,7 +178,7 @@ def get_local_llm(
     which breaks JSON parsing.
     """
     kwargs = {"reasoning_effort": reasoning_effort} if reasoning_effort else {}
-    return ChatOpenAI(
+    llm = ChatOpenAI(
         model=model,
         openai_api_key="ollama",
         openai_api_base=base_url,
@@ -165,3 +187,7 @@ def get_local_llm(
         max_retries=LLM_CLIENT_MAX_RETRIES,
         **kwargs,
     )
+    # Tag the client with a provider-qualified slug so Mind.billed_model never
+    # attributes free local tokens to MindConfig.llm_model (e.g. OpenRouter Haiku).
+    object.__setattr__(llm, "billed_model", f"{constants.LOCAL_MODEL_PREFIX}{model}")
+    return llm

@@ -76,9 +76,10 @@ def test_the_guard_can_actually_fail():
         assert RETIRING_SLUG.search(slug), f"guard fails open on {slug}"
 
     maintained = [
-        "google/gemini-2.5-flash-lite",
+        "google/gemini-3.1-flash-lite",
         "google/gemini-2.5-flash",
-        "anthropic/claude-sonnet-4",
+        "anthropic/claude-sonnet-5",
+        "anthropic/claude-haiku-5.5",
     ]
     for slug in maintained:
         assert not RETIRING_SLUG.search(slug), f"guard false-positives on {slug}"
@@ -90,6 +91,7 @@ def test_langchain_model_aliases_the_constants_table():
     The duplication that made NPC-1012 a two-file fix is gone by construction; this
     asserts the aliasing survives, so re-introducing a literal here fails loudly.
     """
+    assert constants.CLAUDE_HAIKU is LangChainModel.CLAUDE_HAIKU
     assert constants.SONNET is LangChainModel.CLAUDE_SONNET
     assert constants.GEMINI_FLASH is LangChainModel.GEMINI_FLASH
     assert constants.GEMINI_FLASH_LITE is LangChainModel.GEMINI_FLASH_LITE
@@ -103,6 +105,11 @@ def test_pipeline_defaults_resolve_to_declared_model_families():
     The family set is written out rather than derived from the module, because
     deriving it would re-include the DEFAULT_* values and make this pass by identity.
     """
-    families = {constants.SONNET, constants.GEMINI_FLASH, constants.GEMINI_FLASH_LITE}
+    families = {
+        constants.CLAUDE_HAIKU,
+        constants.SONNET,
+        constants.GEMINI_FLASH,
+        constants.GEMINI_FLASH_LITE,
+    }
     assert constants.DEFAULT_SMALL_MODEL in families
     assert constants.DEFAULT_LARGE_MODEL in families

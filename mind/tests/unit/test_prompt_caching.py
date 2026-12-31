@@ -56,7 +56,7 @@ def make_state(situation: str = "At the forge") -> PipelineState:
 class TestSupportsCacheControl:
     def test_allowlisted_models(self):
         assert supports_cache_control(constants.SONNET)
-        assert supports_cache_control(constants.GEMINI_FLASH)
+        assert supports_cache_control(constants.CLAUDE_HAIKU)
         assert supports_cache_control(constants.GEMINI_FLASH_LITE)
 
     def test_unknown_slug_defaults_off(self):

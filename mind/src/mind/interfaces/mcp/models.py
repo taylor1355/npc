@@ -25,8 +25,8 @@ class MindConfig(BaseModel):
 
     traits: list[str]
 
-    # LLM configuration
-    llm_model: str = LangChainModel.GEMINI_FLASH_LITE  # LangChain model identifier
+    # LLM configuration — follows the pipeline's DEFAULT_SMALL_MODEL.
+    llm_model: str = LangChainModel.CLAUDE_HAIKU
 
     # Memory configuration. The defaults live in mind.constants so there is a single
     # named source for them: relink_mind/forget_mind need to name the default storage
