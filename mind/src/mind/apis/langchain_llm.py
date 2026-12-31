@@ -1,4 +1,4 @@
-"""LangChain LLM factory: OpenRouter by default, a Claude subscription on request"""
+"""LangChain LLM factory: local Ollama by default, Claude subscription or OpenRouter on request."""
 
 import os
 
@@ -94,15 +94,16 @@ def get_llm(model: str, temperature: float = 0) -> BaseChatModel:
             output. OpenRouter and local only: the Claude CLI has no such control.
 
     Returns:
-        A chat model bounded by LLM_REQUEST_TIMEOUT_SECONDS with client-level retry
-        disabled — see the constants above for why both are explicit rather than left
-        to defaults.
+        A chat model with client-level retry disabled, bounded by
+        LOCAL_LLM_REQUEST_TIMEOUT_SECONDS for ``local`` and
+        LLM_REQUEST_TIMEOUT_SECONDS for remote providers — see the constants
+        above for why both are explicit rather than left to defaults.
     """
     provider = llm_provider()
 
     if provider == PROVIDER_LOCAL:
         local_model = os.environ.get("MIND_LOCAL_MODEL") or constants.DEFAULT_LOCAL_MODEL
-        base_url = os.environ.get("MIND_LOCAL_BASE_URL", OLLAMA_DEFAULT_BASE_URL)
+        base_url = os.environ.get("MIND_LOCAL_BASE_URL", "").strip() or OLLAMA_DEFAULT_BASE_URL
         reasoning = os.environ.get("MIND_LOCAL_REASONING_EFFORT") or None
         return get_local_llm(
             local_model, base_url=base_url, temperature=temperature, reasoning_effort=reasoning
@@ -177,7 +178,7 @@ def get_local_llm(
     which breaks JSON parsing.
     """
     kwargs = {"reasoning_effort": reasoning_effort} if reasoning_effort else {}
-    return ChatOpenAI(
+    llm = ChatOpenAI(
         model=model,
         openai_api_key="ollama",
         openai_api_base=base_url,
@@ -186,3 +187,7 @@ def get_local_llm(
         max_retries=LLM_CLIENT_MAX_RETRIES,
         **kwargs,
     )
+    # Tag the client with a provider-qualified slug so Mind.billed_model never
+    # attributes free local tokens to MindConfig.llm_model (e.g. OpenRouter Haiku).
+    object.__setattr__(llm, "billed_model", f"{constants.LOCAL_MODEL_PREFIX}{model}")
+    return llm

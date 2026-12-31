@@ -23,6 +23,7 @@ from mind.apis.langchain_llm import (
     LLM_PROVIDER_ENV,
     PROVIDER_CLAUDE_SUBSCRIPTION,
     PROVIDER_LOCAL,
+    _require_allow_paid,
     llm_provider,
 )
 from mind.logging_config import get_logger
@@ -199,6 +200,7 @@ def main():
 
     provider = llm_provider()
     if provider not in (PROVIDER_LOCAL, PROVIDER_CLAUDE_SUBSCRIPTION):
+        _require_allow_paid(provider)
         from mind.project_config import OPENROUTER_API_KEY
 
         if not OPENROUTER_API_KEY:

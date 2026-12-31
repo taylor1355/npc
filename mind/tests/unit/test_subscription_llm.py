@@ -25,8 +25,8 @@ from pydantic import BaseModel, ValidationError
 from mind import constants
 from mind.apis import subscription_llm
 from mind.apis.langchain_llm import (
-    ALLOW_PAID_ENV,
     LLM_REQUEST_TIMEOUT_SECONDS,
+    OLLAMA_DEFAULT_BASE_URL,
     PROVIDER_LOCAL,
     get_llm,
     llm_provider,
@@ -40,6 +40,7 @@ from mind.apis.subscription_llm import (
     choose_abundant_pool,
     claude_model_for,
     evaluate_supply,
+    find_claude_cli,
     render_prompt,
 )
 from mind.apis.warm_workers import WarmWorkerPool
@@ -597,6 +598,7 @@ class TestProviderSwitch:
         llm = get_llm(constants.DEFAULT_SMALL_MODEL)
         assert isinstance(llm, ChatOpenAI)
         assert llm.model_name == constants.DEFAULT_LOCAL_MODEL
+        assert llm.billed_model == f"{constants.LOCAL_MODEL_PREFIX}{constants.DEFAULT_LOCAL_MODEL}"
 
     def test_local_respects_env_overrides(self, monkeypatch):
         monkeypatch.setenv("MIND_LOCAL_MODEL", "qwen3.5:9b")
@@ -605,6 +607,120 @@ class TestProviderSwitch:
         llm = get_llm(constants.DEFAULT_SMALL_MODEL)
         assert isinstance(llm, ChatOpenAI)
         assert llm.model_name == "qwen3.5:9b"
+        assert llm.openai_api_base == "http://myhost:11434/v1"
+        assert llm.billed_model == "local/qwen3.5:9b"
+
+    @pytest.mark.parametrize("value", ["", "   "])
+    def test_local_empty_base_url_falls_back_to_default(self, monkeypatch, value):
+        monkeypatch.setenv("MIND_LOCAL_BASE_URL", value)
+        llm = get_llm(constants.DEFAULT_SMALL_MODEL)
+        assert isinstance(llm, ChatOpenAI)
+        assert llm.openai_api_base == OLLAMA_DEFAULT_BASE_URL
+
+    def test_mind_billed_model_attributes_local_provider_to_local_slug(self, monkeypatch):
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+
+        from mind.cognitive_architecture.working_memory import WorkingMemory
+        from mind.interfaces.mcp.mind import Mind
+
+        monkeypatch.delenv("MIND_LLM_PROVIDER", raising=False)
+        monkeypatch.delenv("MIND_LOCAL_MODEL", raising=False)
+
+        def make_mind(llm) -> Mind:
+            return Mind(
+                mind_id="m1",
+                entity_id="e1",
+                traits=[],
+                pipeline=SimpleNamespace(llm=llm),
+                memory_store=MagicMock(),
+                working_memory=WorkingMemory(),
+                llm_model=constants.DEFAULT_SMALL_MODEL,
+            )
+
+        default_mind = make_mind(get_llm(constants.DEFAULT_SMALL_MODEL))
+        assert default_mind.billed_model == f"local/{constants.DEFAULT_LOCAL_MODEL}"
+        assert default_mind.billed_model != constants.DEFAULT_SMALL_MODEL
+
+        monkeypatch.setenv("MIND_LOCAL_MODEL", "qwen3.5:9b")
+        custom_mind = make_mind(get_llm(constants.DEFAULT_SMALL_MODEL))
+        assert custom_mind.billed_model == "local/qwen3.5:9b"
+
+    def test_find_claude_cli_falls_back_to_local_bin(self, monkeypatch, tmp_path):
+        local_bin = tmp_path / ".local" / "bin" / "claude"
+        local_bin.parent.mkdir(parents=True)
+        local_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+
+        monkeypatch.delenv("MIND_CLAUDE_CLI", raising=False)
+        monkeypatch.delenv("CLAUDE_CODE_EXECPATH", raising=False)
+        monkeypatch.setattr(subscription_llm.shutil, "which", lambda name: None)
+        monkeypatch.setattr(
+            subscription_llm.os.path,
+            "expanduser",
+            lambda path: str(local_bin) if path == "~/.local/bin/claude" else path,
+        )
+
+        assert find_claude_cli() == str(local_bin)
+
+    @pytest.mark.parametrize("provider", ["openrouter", "auto"])
+    def test_main_fails_fast_for_paid_provider_without_allow_paid(self, monkeypatch, provider):
+        from unittest.mock import patch
+
+        from mind.interfaces.mcp.main import main
+
+        monkeypatch.delenv("MIND_LLM_PROVIDER", raising=False)
+        monkeypatch.delenv("MIND_ALLOW_PAID", raising=False)
+
+        with (
+            patch("sys.argv", ["mind-server", "--provider", provider]),
+            patch("mind.interfaces.mcp.main.uvicorn.run") as serve,
+            patch("mind.interfaces.mcp.main.MCPServer"),
+        ):
+            with pytest.raises(PermissionError, match="MIND_ALLOW_PAID"):
+                main()
+            serve.assert_not_called()
+
+    def test_main_cli_provider_and_allow_paid_flags(self, monkeypatch):
+        import logging
+        from unittest.mock import patch
+
+        from mind.interfaces.mcp.main import main
+
+        root_logger = logging.getLogger()
+        mind_logger = logging.getLogger("mind")
+        saved_root_handlers = list(root_logger.handlers)
+        saved_root_level = root_logger.level
+        saved_mind_level = mind_logger.level
+
+        try:
+            monkeypatch.delenv("MIND_LLM_PROVIDER", raising=False)
+            monkeypatch.delenv("MIND_ALLOW_PAID", raising=False)
+            with (
+                patch("sys.argv", ["mind-server", "--provider", "claude_subscription"]),
+                patch("mind.interfaces.mcp.main.uvicorn.run") as serve,
+                patch("mind.interfaces.mcp.main.MCPServer"),
+            ):
+                main()
+            assert os.environ["MIND_LLM_PROVIDER"] == "claude_subscription"
+            assert "MIND_ALLOW_PAID" not in os.environ
+            serve.assert_called_once()
+
+            monkeypatch.delenv("MIND_LLM_PROVIDER", raising=False)
+            monkeypatch.delenv("MIND_ALLOW_PAID", raising=False)
+            with (
+                patch("sys.argv", ["mind-server", "--provider", "openrouter", "--allow-paid"]),
+                patch("mind.project_config.OPENROUTER_API_KEY", "test-key"),
+                patch("mind.interfaces.mcp.main.uvicorn.run") as serve,
+                patch("mind.interfaces.mcp.main.MCPServer"),
+            ):
+                main()
+            assert os.environ["MIND_LLM_PROVIDER"] == "openrouter"
+            assert os.environ["MIND_ALLOW_PAID"] == "1"
+            serve.assert_called_once()
+        finally:
+            root_logger.handlers[:] = saved_root_handlers
+            root_logger.setLevel(saved_root_level)
+            mind_logger.setLevel(saved_mind_level)
 
     def test_openrouter_refuses_without_allow_paid(self, monkeypatch):
         monkeypatch.setenv("MIND_LLM_PROVIDER", "openrouter")
@@ -657,9 +773,7 @@ with patch("config.Config", side_effect=FileNotFoundError("no keys")) as loader:
     loader.assert_not_called()
 """
         environment = {
-            k: v
-            for k, v in os.environ.items()
-            if k not in ("MIND_LLM_PROVIDER", "MIND_ALLOW_PAID")
+            k: v for k, v in os.environ.items() if k not in ("MIND_LLM_PROVIDER", "MIND_ALLOW_PAID")
         }
         environment["PYTHONPATH"] = str(Path(__file__).resolve().parents[2] / "src")
         result = subprocess.run(
@@ -686,9 +800,7 @@ with patch("config.Config", side_effect=FileNotFoundError("no keys")) as loader:
     loader.assert_not_called()
 """
         environment = {
-            k: v
-            for k, v in os.environ.items()
-            if k not in ("MIND_LLM_PROVIDER", "MIND_ALLOW_PAID")
+            k: v for k, v in os.environ.items() if k not in ("MIND_LLM_PROVIDER", "MIND_ALLOW_PAID")
         }
         environment["PYTHONPATH"] = str(Path(__file__).resolve().parents[2] / "src")
         environment["MIND_LLM_PROVIDER"] = "claude_subscription"

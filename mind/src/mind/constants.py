@@ -18,12 +18,17 @@ DEFAULT_LOCAL_MODEL = "gemma4:e4b"
 DEFAULT_SMALL_MODEL = CLAUDE_HAIKU
 DEFAULT_LARGE_MODEL = SONNET
 
+# Slug prefix for calls served by a local OpenAI-compatible server (e.g. Ollama).
+LOCAL_MODEL_PREFIX = "local/"
+
 # Prompt Caching
 #
 # Models allowed to receive an explicit cache_control breakpoint on prompt
 # content blocks (OpenRouter passes it through to Anthropic/Gemini; OpenAI
 # caches automatically and ignores it). Unknown slugs default OFF: a provider
 # that 400s on an unrecognised key must not take the pipeline down.
+# GEMINI_FLASH (2.5) is kept as a legacy alias above, not an active tier; only
+# current Pareto tiers (Sonnet, Haiku, Gemini 3.1 Flash-Lite) are allowlisted.
 CACHE_CONTROL_MODELS = frozenset({SONNET, CLAUDE_HAIKU, GEMINI_FLASH_LITE})
 
 # Slug prefix for calls served by a Claude subscription through the CLI. The adapter

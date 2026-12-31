@@ -135,8 +135,8 @@ class Mind:
         """The model telemetry attributes spend to.
 
         ``llm_model`` unless the provider served the call with something else, as the
-        subscription providers do: pricing those tokens as the configured slug would put
-        OpenRouter cost on the ledger for calls that cost nothing there.
+        subscription and local providers do: pricing those tokens as the configured slug
+        would put OpenRouter cost on the ledger for calls that cost nothing there.
         """
         billed = getattr(self.pipeline.llm, "billed_model", None)
         return billed if isinstance(billed, str) else self.llm_model
