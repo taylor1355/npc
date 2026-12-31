@@ -1534,12 +1534,12 @@ class TestDecideActionTelemetry:
         """Reporting the requested slug is deterministic and needs no live call"""
         from mind.cognitive_architecture.state import StepTokenUsage
 
-        server = await self._server_with_mind(llm_model="google/gemini-2.5-flash-lite")
+        server = await self._server_with_mind(llm_model="google/gemini-3.1-flash-lite")
         response = await self._decide_with_usage(
             server, {"memory_query": StepTokenUsage(total_tokens=5, model_calls=1)}
         )
 
-        assert response["telemetry"]["model"] == "google/gemini-2.5-flash-lite"
+        assert response["telemetry"]["model"] == "google/gemini-3.1-flash-lite"
 
     async def test_telemetry_is_unreported_when_no_step_reported_usage(self):
         """A live-but-silent provider must not read as a free decision"""

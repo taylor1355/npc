@@ -24,7 +24,14 @@ from pydantic import BaseModel, ValidationError
 
 from mind import constants
 from mind.apis import subscription_llm
-from mind.apis.langchain_llm import LLM_REQUEST_TIMEOUT_SECONDS, get_llm, supports_cache_control
+from mind.apis.langchain_llm import (
+    ALLOW_PAID_ENV,
+    LLM_REQUEST_TIMEOUT_SECONDS,
+    PROVIDER_LOCAL,
+    get_llm,
+    llm_provider,
+    supports_cache_control,
+)
 from mind.apis.subscription_llm import (
     CLAUDE_POOLS,
     ClaudeSubscriptionChatModel,
@@ -125,8 +132,12 @@ class FakeCli:
 def clean_environment(monkeypatch):
     for name in (
         "MIND_LLM_PROVIDER",
+        "MIND_ALLOW_PAID",
         "MIND_CLAUDE_MODEL",
         "MIND_QUOTA_PATH",
+        "MIND_LOCAL_MODEL",
+        "MIND_LOCAL_BASE_URL",
+        "MIND_LOCAL_REASONING_EFFORT",
         "CLAUDE_CONFIG_DIR",
         "CLAUDE_CODE_OAUTH_TOKEN",
     ):
@@ -578,11 +589,38 @@ class StubPaidModel(BaseChatModel):
 
 
 class TestProviderSwitch:
-    @pytest.mark.parametrize("value", [None, "", "openrouter", " OpenRouter "])
-    def test_openrouter_is_the_default(self, monkeypatch, value):
+    @pytest.mark.parametrize("value", [None, ""])
+    def test_local_is_the_default(self, monkeypatch, value):
         if value is not None:
             monkeypatch.setenv("MIND_LLM_PROVIDER", value)
-        assert isinstance(get_llm(constants.GEMINI_FLASH_LITE), ChatOpenAI)
+        assert llm_provider() == PROVIDER_LOCAL
+        llm = get_llm(constants.DEFAULT_SMALL_MODEL)
+        assert isinstance(llm, ChatOpenAI)
+        assert llm.model_name == constants.DEFAULT_LOCAL_MODEL
+
+    def test_local_respects_env_overrides(self, monkeypatch):
+        monkeypatch.setenv("MIND_LOCAL_MODEL", "qwen3.5:9b")
+        monkeypatch.setenv("MIND_LOCAL_BASE_URL", "http://myhost:11434/v1")
+        monkeypatch.setenv("MIND_LOCAL_REASONING_EFFORT", "none")
+        llm = get_llm(constants.DEFAULT_SMALL_MODEL)
+        assert isinstance(llm, ChatOpenAI)
+        assert llm.model_name == "qwen3.5:9b"
+
+    def test_openrouter_refuses_without_allow_paid(self, monkeypatch):
+        monkeypatch.setenv("MIND_LLM_PROVIDER", "openrouter")
+        with pytest.raises(PermissionError, match="MIND_ALLOW_PAID"):
+            get_llm(constants.DEFAULT_SMALL_MODEL)
+
+    def test_openrouter_works_with_allow_paid(self, monkeypatch):
+        monkeypatch.setenv("MIND_LLM_PROVIDER", "openrouter")
+        monkeypatch.setenv("MIND_ALLOW_PAID", "1")
+        llm = get_llm(constants.GEMINI_FLASH_LITE)
+        assert isinstance(llm, ChatOpenAI)
+
+    def test_auto_refuses_without_allow_paid(self, monkeypatch):
+        monkeypatch.setenv("MIND_LLM_PROVIDER", "auto")
+        with pytest.raises(PermissionError, match="MIND_ALLOW_PAID"):
+            get_llm(constants.DEFAULT_SMALL_MODEL)
 
     def test_claude_subscription(self, monkeypatch):
         monkeypatch.setenv("MIND_LLM_PROVIDER", "claude_subscription")
@@ -599,18 +637,19 @@ class TestProviderSwitch:
 
     def test_model_mapping(self, monkeypatch):
         assert claude_model_for(constants.GEMINI_FLASH_LITE) == "haiku"
+        assert claude_model_for(constants.CLAUDE_HAIKU) == "haiku"
         assert claude_model_for(constants.SONNET) == "sonnet"
         monkeypatch.setenv("MIND_CLAUDE_MODEL", "opus")
         assert claude_model_for(constants.SONNET) == "opus"
 
-    def test_the_subscription_needs_no_openrouter_key(self):
+    def test_local_needs_no_openrouter_key(self):
         """Neither import, construction nor server startup reads the credentials file."""
         script = """
 from unittest.mock import patch
 with patch("config.Config", side_effect=FileNotFoundError("no keys")) as loader:
     from mind.apis.langchain_llm import get_llm
     from mind.interfaces.mcp.main import main
-    get_llm("google/gemini-2.5-flash-lite")
+    get_llm("anthropic/claude-haiku-5.5")
     with patch("sys.argv", ["mind-server"]), \\
          patch("mind.interfaces.mcp.main.uvicorn.run") as serve:
         main()
@@ -618,10 +657,41 @@ with patch("config.Config", side_effect=FileNotFoundError("no keys")) as loader:
     loader.assert_not_called()
 """
         environment = {
-            **os.environ,
-            "PYTHONPATH": str(Path(__file__).resolve().parents[2] / "src"),
-            "MIND_LLM_PROVIDER": "claude_subscription",
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("MIND_LLM_PROVIDER", "MIND_ALLOW_PAID")
         }
+        environment["PYTHONPATH"] = str(Path(__file__).resolve().parents[2] / "src")
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+
+    def test_subscription_needs_no_openrouter_key(self):
+        """Neither import, construction nor server startup reads the credentials file."""
+        script = """
+from unittest.mock import patch
+with patch("config.Config", side_effect=FileNotFoundError("no keys")) as loader:
+    from mind.apis.langchain_llm import get_llm
+    from mind.interfaces.mcp.main import main
+    get_llm("anthropic/claude-haiku-5.5")
+    with patch("sys.argv", ["mind-server"]), \\
+         patch("mind.interfaces.mcp.main.uvicorn.run") as serve:
+        main()
+    serve.assert_called_once()
+    loader.assert_not_called()
+"""
+        environment = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("MIND_LLM_PROVIDER", "MIND_ALLOW_PAID")
+        }
+        environment["PYTHONPATH"] = str(Path(__file__).resolve().parents[2] / "src")
+        environment["MIND_LLM_PROVIDER"] = "claude_subscription"
         result = subprocess.run(
             [sys.executable, "-c", script],
             env=environment,
@@ -640,6 +710,7 @@ class TestAutoRouting:
     @pytest.fixture
     def router(self, monkeypatch, paid):
         monkeypatch.setenv("MIND_LLM_PROVIDER", "auto")
+        monkeypatch.setenv("MIND_ALLOW_PAID", "1")
         # The pools' real config directories may not exist on this machine.
         monkeypatch.setattr(subscription_llm.os.path, "isdir", lambda path: True)
         monkeypatch.setattr(

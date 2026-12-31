@@ -92,9 +92,11 @@ class TestProviderCallsAreBounded:
     decision. Both must sit inside the game's 60s deadline ([NPC-1682])."""
 
     @pytest.fixture
-    def llm(self):
+    def llm(self, monkeypatch):
+        monkeypatch.setenv("MIND_LLM_PROVIDER", "openrouter")
+        monkeypatch.setenv("MIND_ALLOW_PAID", "1")
         with patch("mind.project_config.OPENROUTER_API_KEY", "test-key"):
-            return get_llm("google/gemini-2.5-flash-lite")
+            return get_llm("google/gemini-3.1-flash-lite")
 
     def test_the_timeout_reaches_the_http_layer(self, llm):
         """Asserted at httpx, not on the ChatOpenAI field.

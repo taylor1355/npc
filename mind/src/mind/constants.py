@@ -8,13 +8,15 @@
 # the pipeline goes silently dead rather than failing loudly (NPC-1012).
 #
 # This is the single source for model slugs; LangChainModel aliases these values.
-SONNET = "anthropic/claude-sonnet-4"
+CLAUDE_HAIKU = "anthropic/claude-haiku-5.5"
+SONNET = "anthropic/claude-sonnet-5"
 GEMINI_FLASH = "google/gemini-2.5-flash"
-GEMINI_FLASH_LITE = "google/gemini-2.5-flash-lite"
+GEMINI_FLASH_LITE = "google/gemini-3.1-flash-lite"
 
 # Default Models
-DEFAULT_SMALL_MODEL = GEMINI_FLASH_LITE  # Cheapest, fastest for testing
-DEFAULT_LARGE_MODEL = SONNET  # High quality for complex reasoning
+DEFAULT_LOCAL_MODEL = "gemma4:e4b"
+DEFAULT_SMALL_MODEL = CLAUDE_HAIKU
+DEFAULT_LARGE_MODEL = SONNET
 
 # Prompt Caching
 #
@@ -22,7 +24,7 @@ DEFAULT_LARGE_MODEL = SONNET  # High quality for complex reasoning
 # content blocks (OpenRouter passes it through to Anthropic/Gemini; OpenAI
 # caches automatically and ignores it). Unknown slugs default OFF: a provider
 # that 400s on an unrecognised key must not take the pipeline down.
-CACHE_CONTROL_MODELS = frozenset({SONNET, GEMINI_FLASH, GEMINI_FLASH_LITE})
+CACHE_CONTROL_MODELS = frozenset({SONNET, CLAUDE_HAIKU, GEMINI_FLASH_LITE})
 
 # Slug prefix for calls served by a Claude subscription through the CLI. The adapter
 # turns a cache breakpoint into the CLI's (cached) system prompt, so every model behind

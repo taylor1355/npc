@@ -18,7 +18,13 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Mount, Route
 
-from mind.apis.langchain_llm import PROVIDER_CLAUDE_SUBSCRIPTION, llm_provider
+from mind.apis.langchain_llm import (
+    ALLOW_PAID_ENV,
+    LLM_PROVIDER_ENV,
+    PROVIDER_CLAUDE_SUBSCRIPTION,
+    PROVIDER_LOCAL,
+    llm_provider,
+)
 from mind.logging_config import get_logger
 
 from .server import MCPServer
@@ -172,11 +178,27 @@ def main():
         action="store_true",
         help="Enable Starlette debug mode, which returns tracebacks to clients (default: off)",
     )
+    parser.add_argument(
+        "--provider",
+        type=str,
+        default=None,
+        choices=["local", "claude_subscription", "openrouter", "auto"],
+        help="LLM provider (overrides MIND_LLM_PROVIDER env var)",
+    )
+    parser.add_argument(
+        "--allow-paid",
+        action="store_true",
+        help="Permit metered OpenRouter calls (sets MIND_ALLOW_PAID=1)",
+    )
     args = parser.parse_args()
 
-    # HTTP app construction is offline; credentials belong to server startup.
-    # A subscription-only server never calls OpenRouter; `auto` still falls back to it.
-    if llm_provider() != PROVIDER_CLAUDE_SUBSCRIPTION:
+    if args.provider:
+        os.environ[LLM_PROVIDER_ENV] = args.provider
+    if args.allow_paid:
+        os.environ[ALLOW_PAID_ENV] = "1"
+
+    provider = llm_provider()
+    if provider not in (PROVIDER_LOCAL, PROVIDER_CLAUDE_SUBSCRIPTION):
         from mind.project_config import OPENROUTER_API_KEY
 
         if not OPENROUTER_API_KEY:

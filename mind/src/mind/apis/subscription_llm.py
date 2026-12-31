@@ -95,6 +95,10 @@ def find_claude_cli() -> str:
     found = shutil.which("claude") or os.environ.get("CLAUDE_CODE_EXECPATH")
     if found:
         return found
+    # WSL / Linux: ~/.local/bin is often missing from non-login shells' PATH.
+    local_bin = os.path.expanduser("~/.local/bin/claude")
+    if os.path.isfile(local_bin):
+        return local_bin
     # The Windows desktop app bundles the CLI without putting it on PATH.
     bundled = glob.glob(
         os.path.join(os.environ.get("APPDATA", ""), "Claude", "claude-code", "*", "*", "claude.exe")
