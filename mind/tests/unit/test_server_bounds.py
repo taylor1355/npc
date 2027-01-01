@@ -76,7 +76,8 @@ class TestStarletteDebugIsOptIn:
         with (
             _isolated_logging(),
             patch("sys.argv", argv),
-            patch("mind.interfaces.mcp.main.uvicorn.run"),
+            patch("mind.interfaces.mcp.main.uvicorn.Config"),
+            patch("mind.interfaces.mcp.main.uvicorn.Server"),
             patch("mind.interfaces.mcp.main.MCPServer"),
             patch("mind.project_config.OPENROUTER_API_KEY", "test-key"),
             patch("mind.interfaces.mcp.main.create_starlette_app") as factory,

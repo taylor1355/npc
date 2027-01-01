@@ -137,10 +137,11 @@ from unittest.mock import MagicMock, patch
 with patch("config.Config", side_effect=FileNotFoundError("missing test config")) as loader:
     from mind.interfaces.mcp.main import main
     with patch("sys.argv", ["mind-server"]), \\
-         patch("mind.interfaces.mcp.main.uvicorn.run") as serve, \\
+         patch("mind.interfaces.mcp.main.uvicorn.Config"), \\
+         patch("mind.interfaces.mcp.main.uvicorn.Server") as srv_cls, \\
          patch("mind.interfaces.mcp.main.MCPServer"):
         main()
-    serve.assert_called_once()
+    srv_cls.return_value.run.assert_called_once()
     loader.assert_not_called()
 """,
         ],
@@ -167,7 +168,8 @@ from unittest.mock import MagicMock, patch
 with patch("config.Config", side_effect=FileNotFoundError("missing test config")) as loader:
     from mind.interfaces.mcp.main import main
     with patch("sys.argv", ["mind-server"]), \\
-         patch("mind.interfaces.mcp.main.uvicorn.run") as serve, \\
+         patch("mind.interfaces.mcp.main.uvicorn.Config"), \\
+         patch("mind.interfaces.mcp.main.uvicorn.Server") as srv_cls, \\
          patch("mind.interfaces.mcp.main.MCPServer"):
         try:
             main()
@@ -177,7 +179,7 @@ with patch("config.Config", side_effect=FileNotFoundError("missing test config")
         else:
             raise AssertionError("OpenRouter server startup bypassed missing configuration")
         loader.assert_called_once()
-        serve.assert_not_called()
+        srv_cls.return_value.run.assert_not_called()
 """,
         ],
         env=environment,

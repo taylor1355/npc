@@ -4,7 +4,6 @@ import argparse
 import asyncio
 import logging
 import os
-import signal
 import time
 from collections import deque
 
@@ -31,6 +30,8 @@ from mind.logging_config import get_logger
 from .server import MCPServer
 
 logger = get_logger()
+
+_uvicorn_server: "uvicorn.Server | None" = None
 
 # Track server start time for uptime calculations
 SERVER_START_TIME = time.time()
@@ -112,10 +113,10 @@ def create_starlette_app(mcp_server, *, debug: bool = False) -> Starlette:
         logger.info("Shutdown request received from client")
 
         def trigger_shutdown():
-            """Send SIGTERM to self for graceful shutdown"""
-            os.kill(os.getpid(), signal.SIGTERM)
+            """Set the uvicorn server's exit flag for a clean shutdown."""
+            if _uvicorn_server is not None:
+                _uvicorn_server.should_exit = True
 
-        # Schedule shutdown after response is sent
         loop = asyncio.get_event_loop()
         loop.call_later(0.5, trigger_shutdown)
 
@@ -191,7 +192,25 @@ def main():
         action="store_true",
         help="Permit metered OpenRouter calls (sets MIND_ALLOW_PAID=1)",
     )
+    parser.add_argument(
+        "--data-dir",
+        type=str,
+        default=None,
+        help="Working directory for ChromaDB and other data (created if needed)",
+    )
+    parser.add_argument(
+        "--mind-home",
+        type=str,
+        default=None,
+        help="Override MIND_HOME (credentials / config root)",
+    )
     args = parser.parse_args()
+
+    if args.mind_home:
+        os.environ["MIND_HOME"] = args.mind_home
+    if args.data_dir:
+        os.makedirs(args.data_dir, exist_ok=True)
+        os.chdir(args.data_dir)
 
     if args.provider:
         os.environ[LLM_PROVIDER_ENV] = args.provider
@@ -229,8 +248,10 @@ def main():
 
     print(f"Starting NPC Mind MCP server on http://{args.host}:{args.port}/sse")
 
-    # Run using uvicorn
-    uvicorn.run(starlette_app, host=args.host, port=args.port)
+    global _uvicorn_server
+    config = uvicorn.Config(starlette_app, host=args.host, port=args.port)
+    _uvicorn_server = uvicorn.Server(config)
+    _uvicorn_server.run()
 
 
 if __name__ == "__main__":

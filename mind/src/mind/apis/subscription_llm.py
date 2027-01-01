@@ -98,6 +98,13 @@ def find_claude_cli() -> str:
     # WSL / Linux: ~/.local/bin is often missing from non-login shells' PATH.
     local_bin = os.path.expanduser("~/.local/bin/claude")
     if os.path.isfile(local_bin):
+        if os.environ.get("WSL_DISTRO_NAME") and not os.environ.get(CLAUDE_CLI_ENV):
+            logger.warning(
+                "Running under WSL with the Linux Claude CLI. "
+                "The native Windows Mind server avoids the ~100x WSL CLI startup penalty; "
+                "set %s to the Windows claude.exe path to use it.",
+                CLAUDE_CLI_ENV,
+            )
         return local_bin
     # The Windows desktop app bundles the CLI without putting it on PATH.
     bundled = glob.glob(
@@ -306,6 +313,7 @@ class ClaudeSubscriptionChatModel(BaseChatModel):
             f"--effort={self.effort}",
             # A pure completion: no tools, project instructions, hooks, MCP or saved session.
             "--tools=",
+            "--setting-sources=",
             "--safe-mode",
             "--strict-mcp-config",
             "--no-session-persistence",
