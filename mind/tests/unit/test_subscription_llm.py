@@ -673,12 +673,13 @@ class TestProviderSwitch:
 
         with (
             patch("sys.argv", ["mind-server", "--provider", provider]),
-            patch("mind.interfaces.mcp.main.uvicorn.run") as serve,
+            patch("mind.interfaces.mcp.main.uvicorn.Config"),
+            patch("mind.interfaces.mcp.main.uvicorn.Server") as srv_cls,
             patch("mind.interfaces.mcp.main.MCPServer"),
         ):
             with pytest.raises(PermissionError, match="MIND_ALLOW_PAID"):
                 main()
-            serve.assert_not_called()
+            srv_cls.return_value.run.assert_not_called()
 
     def test_main_cli_provider_and_allow_paid_flags(self, monkeypatch):
         import logging
@@ -697,26 +698,28 @@ class TestProviderSwitch:
             monkeypatch.delenv("MIND_ALLOW_PAID", raising=False)
             with (
                 patch("sys.argv", ["mind-server", "--provider", "claude_subscription"]),
-                patch("mind.interfaces.mcp.main.uvicorn.run") as serve,
+                patch("mind.interfaces.mcp.main.uvicorn.Config"),
+                patch("mind.interfaces.mcp.main.uvicorn.Server") as srv_cls,
                 patch("mind.interfaces.mcp.main.MCPServer"),
             ):
                 main()
             assert os.environ["MIND_LLM_PROVIDER"] == "claude_subscription"
             assert "MIND_ALLOW_PAID" not in os.environ
-            serve.assert_called_once()
+            srv_cls.return_value.run.assert_called_once()
 
             monkeypatch.delenv("MIND_LLM_PROVIDER", raising=False)
             monkeypatch.delenv("MIND_ALLOW_PAID", raising=False)
             with (
                 patch("sys.argv", ["mind-server", "--provider", "openrouter", "--allow-paid"]),
                 patch("mind.project_config.OPENROUTER_API_KEY", "test-key"),
-                patch("mind.interfaces.mcp.main.uvicorn.run") as serve,
+                patch("mind.interfaces.mcp.main.uvicorn.Config"),
+                patch("mind.interfaces.mcp.main.uvicorn.Server") as srv_cls,
                 patch("mind.interfaces.mcp.main.MCPServer"),
             ):
                 main()
             assert os.environ["MIND_LLM_PROVIDER"] == "openrouter"
             assert os.environ["MIND_ALLOW_PAID"] == "1"
-            serve.assert_called_once()
+            srv_cls.return_value.run.assert_called_once()
         finally:
             root_logger.handlers[:] = saved_root_handlers
             root_logger.setLevel(saved_root_level)
@@ -767,9 +770,10 @@ with patch("config.Config", side_effect=FileNotFoundError("no keys")) as loader:
     from mind.interfaces.mcp.main import main
     get_llm("anthropic/claude-haiku-5.5")
     with patch("sys.argv", ["mind-server"]), \\
-         patch("mind.interfaces.mcp.main.uvicorn.run") as serve:
+         patch("mind.interfaces.mcp.main.uvicorn.Config"), \\
+         patch("mind.interfaces.mcp.main.uvicorn.Server") as srv_cls:
         main()
-    serve.assert_called_once()
+    srv_cls.return_value.run.assert_called_once()
     loader.assert_not_called()
 """
         environment = {
@@ -794,9 +798,10 @@ with patch("config.Config", side_effect=FileNotFoundError("no keys")) as loader:
     from mind.interfaces.mcp.main import main
     get_llm("anthropic/claude-haiku-5.5")
     with patch("sys.argv", ["mind-server"]), \\
-         patch("mind.interfaces.mcp.main.uvicorn.run") as serve:
+         patch("mind.interfaces.mcp.main.uvicorn.Config"), \\
+         patch("mind.interfaces.mcp.main.uvicorn.Server") as srv_cls:
         main()
-    serve.assert_called_once()
+    srv_cls.return_value.run.assert_called_once()
     loader.assert_not_called()
 """
         environment = {

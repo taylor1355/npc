@@ -264,15 +264,16 @@ class TestDecisionDeadline:
         assert server.minds[MIND_ID].working_memory == before
         assert server.minds[MIND_ID].daily_memories == []
 
-    async def test_a_foreign_timeout_error_takes_the_generic_branch(self, monkeypatch):
+    async def test_a_foreign_timeout_error_takes_the_provider_timeout_branch(self, monkeypatch):
         """Only the deadline's own expiry is 'the deadline': a provider's
-        TimeoutError (here, instantly) must not be reported as one."""
+        TimeoutError is reported as a clean 'Provider timeout'."""
         llm = ScriptedLLM([TimeoutError("provider read timeout")])
         server = await _make_server(monkeypatch, llm)
 
         response = await _decide(server)
 
-        assert response["error_message"] == "Unexpected server error"
+        assert response["error_message"] == "Provider timeout"
+        assert response["details"] == "provider read timeout"
         assert "telemetry" in response
 
 

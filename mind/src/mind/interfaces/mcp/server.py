@@ -127,35 +127,20 @@ def _extract_conversation_observations(
     conversations = []
     for event in events:
         if event.event_type == MindEventType.INTERACTION_OBSERVATION:
+            if not isinstance(event.payload, dict) or CONVERSATION_MARKER_FIELD not in event.payload:
+                logger.debug(
+                    f"[{entity_id}] Skipping non-conversation interaction observation"
+                )
+                continue
             try:
-                # Parse the payload as ConversationObservation
                 conv_obs = ConversationObservation.model_validate(event.payload)
                 conversations.append(conv_obs)
             except ValidationError as e:
-                # Two very different cases reach this handler, and collapsing them is
-                # what made a stricter model dangerous here.
-                #
-                # INTERACTION_OBSERVATION covers every interaction kind - sitting,
-                # eating, and the rest - so most payloads that fail to validate are
-                # simply not conversations. That is routine and stays at debug.
-                #
-                # But a payload that IS a conversation and still fails validation is a
-                # real malformation, and skipping it silently drops the ENTIRE
-                # conversation from the mind's perception - worse than any dedup bug,
-                # because nothing anywhere would say so. Since ConversationMessage.id
-                # became required, a message missing one lands exactly here. Say it
-                # loudly and stay inert.
-                payload = event.payload if isinstance(event.payload, dict) else {}
-                if CONVERSATION_MARKER_FIELD in payload:
-                    logger.error(
-                        f"[{entity_id}] MALFORMED conversation observation for interaction "
-                        f"{payload.get('interaction_id')!r} - dropping the whole conversation "
-                        f"from this cycle's perception. Validation error: {e}"
-                    )
-                else:
-                    logger.debug(
-                        f"[{entity_id}] Skipping non-conversation interaction observation: {e}"
-                    )
+                logger.error(
+                    f"[{entity_id}] MALFORMED conversation observation for interaction "
+                    f"{event.payload.get('interaction_id')!r} - dropping the whole conversation "
+                    f"from this cycle's perception. Validation error: {e}"
+                )
                 continue
     return conversations
 
@@ -579,9 +564,7 @@ class MCPServer:
                 return _error_response(
                     request_id, "Action validation failed", details=str(e), telemetry=_spent()
                 )
-            except TimeoutError:
-                # asyncio.timeout converts only ITS OWN expiry; any other
-                # TimeoutError (a provider's, say) is an ordinary unexpected error.
+            except TimeoutError as err:
                 if deadline is not None and deadline.expired():
                     spent = _spent()
                     logger.warning(
@@ -595,8 +578,13 @@ class MCPServer:
                         f"Decision deadline of {DECISION_DEADLINE_SECONDS:g} s exceeded",
                         telemetry=spent,
                     )
-                logger.exception(f"[{request_id}] Unexpected error in decide_action for {mind_id}")
-                return _error_response(request_id, "Unexpected server error", telemetry=_spent())
+                logger.warning(
+                    f"[{request_id}] [{entity_for_logs}] Provider timeout in "
+                    f"decide_action for {mind_id}: {err}"
+                )
+                return _error_response(
+                    request_id, "Provider timeout", details=str(err), telemetry=_spent()
+                )
             except asyncio.CancelledError:
                 # The game abandoned the decision (notifications/cancelled). Log
                 # what the cancelled thinking cost, then re-raise: swallowing a
