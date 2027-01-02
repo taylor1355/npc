@@ -6,7 +6,7 @@ import time
 import pytest
 from starlette.testclient import TestClient
 
-from mind.interfaces.mcp.main import LOG_HANDLER, create_starlette_app
+from mind.interfaces.mcp.main import LAUNCH_TOKEN, LOG_HANDLER, create_starlette_app
 from mind.interfaces.mcp.server import MCPServer
 
 
@@ -69,6 +69,13 @@ class TestHealthEndpoint:
         assert isinstance(data["uptime_seconds"], (int, float))
         assert data["uptime_seconds"] >= 0
 
+    def test_health_contains_launch_token(self, test_client):
+        """Should include launch_token field matching the module-level token"""
+        response = test_client.get("/health")
+        data = response.json()
+        assert "launch_token" in data
+        assert data["launch_token"] == LAUNCH_TOKEN
+
     def test_health_rejects_post(self, test_client):
         """Should reject POST requests"""
         response = test_client.post("/health")
@@ -95,6 +102,38 @@ class TestShutdownEndpoint:
         data = response.json()
         assert "status" in data
         assert data["status"] == "shutting down"
+
+    def test_shutdown_with_matching_token_succeeds(self, test_client):
+        """Should accept shutdown when caller sends the correct launch_token"""
+        response = test_client.post("/shutdown", json={"launch_token": LAUNCH_TOKEN})
+        assert response.status_code == 200
+        assert response.json()["status"] == "shutting down"
+
+    def test_shutdown_with_wrong_token_returns_409(self, test_client):
+        """Should refuse shutdown with 409 when caller token doesn't match"""
+        response = test_client.post("/shutdown", json={"launch_token": "wrong-token"})
+        assert response.status_code == 409
+        data = response.json()
+        assert "launch_token mismatch" in data["error"]
+        assert data["server_token"] == LAUNCH_TOKEN
+
+    def test_shutdown_without_token_still_succeeds(self, test_client):
+        """Legacy callers sending no body should still shut down (backward compat)"""
+        response = test_client.post("/shutdown")
+        assert response.status_code == 200
+        assert response.json()["status"] == "shutting down"
+
+    def test_shutdown_with_empty_json_body_succeeds(self, test_client):
+        """A JSON body without launch_token should still shut down"""
+        response = test_client.post("/shutdown", json={})
+        assert response.status_code == 200
+        assert response.json()["status"] == "shutting down"
+
+    def test_shutdown_with_non_json_body_succeeds(self, test_client):
+        """A non-JSON body should be tolerated (backward compat)"""
+        response = test_client.post("/shutdown", content=b"not json")
+        assert response.status_code == 200
+        assert response.json()["status"] == "shutting down"
 
     def test_shutdown_rejects_get(self, test_client):
         """Should reject GET requests"""
