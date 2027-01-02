@@ -193,10 +193,25 @@ class MindStateResponse(BaseModel):
 
 
 class ConsolidationResponse(BaseModel):
-    """Memory consolidation result"""
+    """Memory consolidation result with token spend payload (NPC-2728).
+
+    The token fields let the simulation read consolidation cost off the wire
+    rather than guessing, and budget_ceiling is the authoritative source for
+    the daily cap so the simulation never needs its own copy of the constant.
+    """
 
     status: str
     consolidated_count: int
+
+    # Token spend for this consolidation call.
+    input_tokens: int = 0
+    output_tokens: int = 0
+    total_tokens: int = 0
+
+    # Budget accounting against the unified daily ceiling.
+    budget_ceiling: int = 0
+    budget_remaining: int = 0
+    budget_exceeded: bool = False
 
 
 MindInfoStatus = Literal[

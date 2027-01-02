@@ -19,7 +19,7 @@ from mind.cognitive_architecture.observations import (
     Observation,
 )
 from mind.cognitive_architecture.state import Deliberation
-from mind.constants import DEFAULT_MEMORY_STORAGE_PATH
+from mind.constants import CONSOLIDATION_TOKEN_CEILING_PER_DAY, DEFAULT_MEMORY_STORAGE_PATH
 from mind.logging_config import get_logger
 
 from .mind import Mind
@@ -643,7 +643,11 @@ class MCPServer:
                 mind_id: Mind to consolidate memories for
             """
             if mind_id not in self.minds:
-                return ConsolidationResponse(status="error", consolidated_count=0)
+                return ConsolidationResponse(
+                    status="error",
+                    consolidated_count=0,
+                    budget_ceiling=CONSOLIDATION_TOKEN_CEILING_PER_DAY,
+                )
 
             mind = self.minds[mind_id]
 
@@ -655,7 +659,27 @@ class MCPServer:
                 )
 
             count = await mind.consolidate()
-            return ConsolidationResponse(status="success", consolidated_count=count)
+
+            report = mind.last_consolidation
+            usage = report.usage if report is not None else None
+            input_tokens = usage.prompt_tokens if usage else 0
+            output_tokens = usage.completion_tokens if usage else 0
+            total_tokens = usage.total_tokens if usage else 0
+
+            _, day_spent = mind.consolidation_spend
+            budget_remaining = max(0, CONSOLIDATION_TOKEN_CEILING_PER_DAY - day_spent)
+            budget_exceeded = day_spent > CONSOLIDATION_TOKEN_CEILING_PER_DAY
+
+            return ConsolidationResponse(
+                status="success",
+                consolidated_count=count,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                total_tokens=total_tokens,
+                budget_ceiling=CONSOLIDATION_TOKEN_CEILING_PER_DAY,
+                budget_remaining=budget_remaining,
+                budget_exceeded=budget_exceeded,
+            )
 
         @self.mcp.tool()
         async def cleanup_mind(
