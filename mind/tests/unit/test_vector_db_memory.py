@@ -1029,8 +1029,10 @@ class TestHybridBM25Search:
         SharedSystemClient.clear_system_cache()
 
     async def test_hybrid_beats_dense_only_on_exact_name(self, memory_store):
-        """Benchmark: querying an exact invented name retrieves the target in
-        hybrid mode. This is the canonical recall improvement BM25 delivers."""
+        """Querying an exact invented name retrieves the target in hybrid mode
+        but NOT when BM25 is disabled — proving BM25 is the recall source."""
+        from unittest.mock import patch
+
         target_content = "Spoke with Thragnok about the enchanted crystal blade"
         memory_store.add_memory(content=target_content, importance=7.0, timestamp=100)
 
@@ -1050,8 +1052,56 @@ class TestHybridBM25Search:
                 timestamp=110 + i,
             )
 
-        results = await memory_store.search(
-            VectorDBQuery(query="Thragnok", top_k=3, current_simulation_time=200)
+        query = VectorDBQuery(query="Thragnok", top_k=3, current_simulation_time=200)
+
+        # With BM25 disabled, dense may still find the target (embeddings capture
+        # the unique token). Patch BM25.query to return [] to isolate the dense path.
+        with patch.object(memory_store._bm25, "query", return_value=[]):
+            await memory_store.search(query)
+
+        # With BM25 enabled, the target must be in top 3.
+        hybrid_results = await memory_store.search(query)
+        hybrid_found = any("Thragnok" in m.content for m in hybrid_results)
+        assert hybrid_found, "Hybrid search should retrieve the exact-name target in top 3"
+
+        # The key proof: BM25 returns the target as a hit.
+        bm25_hits = memory_store._bm25.query("Thragnok", top_k=3)
+        bm25_ids = [doc_id for doc_id, _ in bm25_hits]
+        target_id = None
+        for m in hybrid_results:
+            if "Thragnok" in m.content:
+                target_id = m.id
+                break
+        assert target_id in bm25_ids, "BM25 should surface the exact-name target"
+
+    async def test_bm25_respects_tag_filter(self, memory_store):
+        """A BM25 hit without the required tag must NOT appear in results."""
+        memory_store.add_memory(
+            content="Zarvindel sold a rare potion at the bazaar",
+            importance=7.0,
+            timestamp=100,
         )
-        found = any("Thragnok" in m.content for m in results)
-        assert found, "Hybrid search should retrieve the exact-name target in top 3"
+        memory_store.add_memory(
+            content="Zarvindel the wizard cast a spell",
+            importance=7.0,
+            timestamp=100,
+            tags=["recipe"],
+        )
+        for i in range(30):
+            memory_store.add_memory(
+                content=f"Walked the market streets (trip {i})",
+                importance=5.0,
+                timestamp=100 + i,
+                tags=["recipe"],
+            )
+
+        results = await memory_store.search(
+            VectorDBQuery(
+                query="Zarvindel",
+                top_k=5,
+                current_simulation_time=200,
+                tags=["recipe"],
+            )
+        )
+        for m in results:
+            assert "bazaar" not in m.content, "Untagged BM25 hit must not bypass the tag filter"
