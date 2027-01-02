@@ -127,10 +127,11 @@ def _extract_conversation_observations(
     conversations = []
     for event in events:
         if event.event_type == MindEventType.INTERACTION_OBSERVATION:
-            if not isinstance(event.payload, dict) or CONVERSATION_MARKER_FIELD not in event.payload:
-                logger.debug(
-                    f"[{entity_id}] Skipping non-conversation interaction observation"
-                )
+            if (
+                not isinstance(event.payload, dict)
+                or CONVERSATION_MARKER_FIELD not in event.payload
+            ):
+                logger.debug(f"[{entity_id}] Skipping non-conversation interaction observation")
                 continue
             try:
                 conv_obs = ConversationObservation.model_validate(event.payload)
@@ -646,7 +647,6 @@ class MCPServer:
                 return ConsolidationResponse(
                     status="error",
                     consolidated_count=0,
-                    budget_ceiling=CONSOLIDATION_TOKEN_CEILING_PER_DAY,
                 )
 
             mind = self.minds[mind_id]
@@ -676,7 +676,6 @@ class MCPServer:
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,
                 total_tokens=total_tokens,
-                budget_ceiling=CONSOLIDATION_TOKEN_CEILING_PER_DAY,
                 budget_remaining=budget_remaining,
                 budget_exceeded=budget_exceeded,
             )

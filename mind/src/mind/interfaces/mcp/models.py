@@ -10,7 +10,11 @@ from mind.cognitive_architecture.memory.retrieval import RetrievalWeights
 from mind.cognitive_architecture.remark_catalogue import RemarkCatalogue
 from mind.cognitive_architecture.state import PipelineState, StepTokenUsage
 from mind.cognitive_architecture.working_memory import WorkingMemory
-from mind.constants import DEFAULT_EMBEDDING_MODEL, DEFAULT_MEMORY_STORAGE_PATH
+from mind.constants import (
+    CONSOLIDATION_TOKEN_CEILING_PER_DAY,
+    DEFAULT_EMBEDDING_MODEL,
+    DEFAULT_MEMORY_STORAGE_PATH,
+)
 
 # === Configuration Models ===
 
@@ -209,7 +213,7 @@ class ConsolidationResponse(BaseModel):
     total_tokens: int = 0
 
     # Budget accounting against the unified daily ceiling.
-    budget_ceiling: int = 0
+    budget_ceiling: int = Field(default=CONSOLIDATION_TOKEN_CEILING_PER_DAY)
     budget_remaining: int = 0
     budget_exceeded: bool = False
 

@@ -1762,9 +1762,7 @@ class TestConsolidationTokenSpendPayload:
         server = MCPServer()
         await self._create_mind_with_memories(server)
 
-        result = await server.mcp.call_tool(
-            "consolidate_memories", {"mind_id": "mind_cs"}
-        )
+        result = await server.mcp.call_tool("consolidate_memories", {"mind_id": "mind_cs"})
         response = parse_response(result)
 
         assert response["status"] == "success"
@@ -1776,9 +1774,7 @@ class TestConsolidationTokenSpendPayload:
         server = MCPServer()
         await self._create_mind_with_memories(server)
 
-        result = await server.mcp.call_tool(
-            "consolidate_memories", {"mind_id": "mind_cs"}
-        )
+        result = await server.mcp.call_tool("consolidate_memories", {"mind_id": "mind_cs"})
         response = parse_response(result)
 
         assert response["status"] == "success"
@@ -1791,18 +1787,23 @@ class TestConsolidationTokenSpendPayload:
 
     @pytest.mark.asyncio
     async def test_consolidation_response_budget_remaining_decreases(self):
-        """After a consolidation that used tokens, budget_remaining reflects spend."""
+        """After prior spend, budget_remaining reflects cumulative cost."""
         from mind.constants import CONSOLIDATION_TOKEN_CEILING_PER_DAY
 
         server = MCPServer()
-        await self._create_mind_with_memories(server)
+        mind = await self._create_mind_with_memories(server)
 
-        result = await server.mcp.call_tool(
-            "consolidate_memories", {"mind_id": "mind_cs"}
-        )
+        prior_spend = 1500
+        day = (mind.last_simulation_time or 0) // 1440
+        mind.consolidation_spend = (day, prior_spend)
+
+        result = await server.mcp.call_tool("consolidate_memories", {"mind_id": "mind_cs"})
         response = parse_response(result)
 
-        assert response["budget_remaining"] == CONSOLIDATION_TOKEN_CEILING_PER_DAY - response["total_tokens"]
+        assert response["budget_remaining"] == (
+            CONSOLIDATION_TOKEN_CEILING_PER_DAY - prior_spend - response["total_tokens"]
+        )
+        assert response["budget_remaining"] < CONSOLIDATION_TOKEN_CEILING_PER_DAY
         assert response["budget_exceeded"] is False
 
     @pytest.mark.asyncio
@@ -1812,9 +1813,7 @@ class TestConsolidationTokenSpendPayload:
         from mind.constants import CONSOLIDATION_TOKEN_CEILING_PER_DAY
 
         server = MCPServer()
-        result = await server.mcp.call_tool(
-            "consolidate_memories", {"mind_id": "nonexistent"}
-        )
+        result = await server.mcp.call_tool("consolidate_memories", {"mind_id": "nonexistent"})
         response = parse_response(result)
 
         assert response["status"] == "error"
@@ -1834,9 +1833,7 @@ class TestConsolidationTokenSpendPayload:
         day = (mind.last_simulation_time or 0) // 1440
         mind.consolidation_spend = (day, CONSOLIDATION_TOKEN_CEILING_PER_DAY + 100)
 
-        result = await server.mcp.call_tool(
-            "consolidate_memories", {"mind_id": "mind_cs"}
-        )
+        result = await server.mcp.call_tool("consolidate_memories", {"mind_id": "mind_cs"})
         response = parse_response(result)
 
         assert response["budget_exceeded"] is True
@@ -1852,9 +1849,7 @@ class TestConsolidationTokenSpendPayload:
         server = MCPServer()
         await self._create_mind_with_memories(server)
 
-        result = await server.mcp.call_tool(
-            "consolidate_memories", {"mind_id": "mind_cs"}
-        )
+        result = await server.mcp.call_tool("consolidate_memories", {"mind_id": "mind_cs"})
         response = parse_response(result)
 
         assert response["budget_ceiling"] == 5000
