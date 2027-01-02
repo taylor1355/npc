@@ -336,7 +336,9 @@ The destructive counterpart to `cleanup_mind`: deletes the persisted collection 
 
 That record is a **process-local cache backed by a JSON sidecar** (NPC-1032). `create_mind` writes the full creating config (after `_config_to_record` stripping) as `mind_config_{mind_id}.json` alongside the ChromaDB storage. `_config_for` loads the sidecar into the in-memory map on first access after a restart. Across an eviction (`cleanup_mind` then `relink_mind`) both the cache and the sidecar are intact. Across a **server restart** the in-memory cache is empty but the sidecar restores full fidelity — traits, personality_dimensions, llm_model, embedding_model, remark_catalogue, dimensions, and retrieval_weights. `forget_mind` deletes the sidecar; `cleanup_mind` retains it (matching the retain-on-release contract).
 
-The optional `memory_storage_path` parameter on `relink_mind` / `forget_mind` still exists for minds created **before** the sidecar feature, where no sidecar was written. For those legacy minds, supplying the path after a restart restores addressability but not fidelity (the same pre-NPC-1032 behavior).
+The optional `memory_storage_path` parameter on `relink_mind` / `forget_mind` still exists for minds created **before** the sidecar feature, where no sidecar was written. For those legacy minds, supplying the path after a restart restores addressability but not fidelity (the same pre-NPC-1032 behavior) — in particular, a mind whose creating config set a non-default `embedding_model` is rehydrated with the wrong model querying its stored vectors (silent mismatch).
+
+**`mind_id` restriction:** ids containing path separators (`/`, `\`) are rejected at `create_mind` to prevent the sidecar path from escaping the storage directory. `relink_mind` and `forget_mind` degrade to `not_found` for such ids rather than raising.
 
 Two limits worth knowing:
 

@@ -257,12 +257,14 @@ class MCPServer:
     def _safe_sidecar_name(mind_id: str) -> str:
         """Derive a filesystem-safe sidecar filename from a mind_id.
 
-        Rejects ids containing path separators or '..' to prevent a
-        client-supplied mind_id from writing or deleting outside storage_path.
+        Rejects ids containing path separators to prevent a client-supplied
+        mind_id from writing or deleting outside storage_path.  The filename
+        prefix ``mind_config_`` makes a bare ``..`` id harmless, so only
+        separators need rejection.
         """
-        if ".." in mind_id or "/" in mind_id or "\\" in mind_id or os.sep in mind_id:
+        if "/" in mind_id or "\\" in mind_id or os.sep in mind_id:
             raise ValueError(
-                f"mind_id {mind_id!r} contains path separators or '..'; refusing sidecar operation"
+                f"mind_id {mind_id!r} contains path separators; refusing sidecar operation"
             )
         return f"mind_config_{mind_id}.json"
 
@@ -292,8 +294,16 @@ class MCPServer:
 
     @staticmethod
     def _load_persisted_config(storage_path: str, mind_id: str) -> MindConfig | None:
-        """Load a MindConfig from its JSON sidecar, or None if absent."""
-        path = MCPServer._config_sidecar_path(storage_path, mind_id)
+        """Load a MindConfig from its JSON sidecar, or None if absent.
+
+        Returns None (not raises) for malformed mind_ids, missing files, and
+        corrupt sidecars so that relink/forget degrade to ``not_found`` rather
+        than crashing on a client-supplied id.
+        """
+        try:
+            path = MCPServer._config_sidecar_path(storage_path, mind_id)
+        except ValueError:
+            return None
         if not os.path.isfile(path):
             return None
         try:
@@ -309,7 +319,10 @@ class MCPServer:
     @staticmethod
     def _delete_persisted_config(storage_path: str, mind_id: str) -> None:
         """Remove the persisted MindConfig sidecar, if it exists."""
-        path = MCPServer._config_sidecar_path(storage_path, mind_id)
+        try:
+            path = MCPServer._config_sidecar_path(storage_path, mind_id)
+        except ValueError:
+            return
         try:
             os.remove(path)
         except FileNotFoundError:
@@ -370,7 +383,11 @@ class MCPServer:
               and dimensions — not just the storage path.
           2. A default config pointed at the caller-supplied memory_storage_path.
              The restart fallback when no sidecar exists (e.g. a mind created before
-             this feature). Closes addressability but not fidelity.
+             NPC-1032). Closes addressability but not fidelity: traits,
+             personality_dimensions, llm_model, embedding_model, remark_catalogue,
+             and dimensions all reset to defaults, so a mind whose creating config
+             set a non-default embedding_model is rehydrated with the wrong model
+             querying its stored vectors (silent mismatch).
           3. A fully default config. A genuine gap, not a safe default.
         """
         recorded = self.mind_configs.get(mind_id)

@@ -1824,10 +1824,93 @@ class TestPersistedConfigFidelity:
         assert persisted.retrieval_weights.spatial == 0.3
 
     def test_path_traversal_mind_id_is_rejected(self):
-        """A mind_id containing path separators or '..' must not reach the filesystem."""
+        """A mind_id containing path separators must not reach the filesystem."""
         for bad_id in ["../../x", "foo/bar", "a\\b", "..\\etc"]:
             with pytest.raises(ValueError, match="path separators"):
                 MCPServer._safe_sidecar_name(bad_id)
+
+    def test_double_dot_in_mind_id_is_accepted(self):
+        """A mind_id like 'a..b' is a valid name; only path separators are rejected."""
+        name = MCPServer._safe_sidecar_name("a..b")
+        assert name == "mind_config_a..b.json"
+
+    @pytest.mark.asyncio
+    async def test_corrupt_sidecar_falls_back_to_defaults(self):
+        """A corrupt sidecar logs a warning and relink degrades to case-2 defaults."""
+        import os
+
+        server1 = MCPServer()
+        await server1.mcp.call_tool(
+            "create_mind",
+            {
+                "mind_id": "mind_corrupt",
+                "entity_id": "entity_corrupt",
+                "config": {
+                    "traits": ["brave"],
+                    "memory_storage_path": self.CUSTOM_PATH,
+                },
+            },
+        )
+        sidecar = MCPServer._config_sidecar_path(self.CUSTOM_PATH, "mind_corrupt")
+        assert os.path.isfile(sidecar)
+        with open(sidecar, "w") as f:
+            f.write("{corrupt json!!")
+        del server1
+
+        server2 = MCPServer()
+        relink = parse_response(
+            await server2.mcp.call_tool(
+                "relink_mind",
+                {
+                    "mind_id": "mind_corrupt",
+                    "entity_id": "entity_corrupt",
+                    "memory_storage_path": self.CUSTOM_PATH,
+                },
+            )
+        )
+        assert relink["status"] == "relinked"
+        assert server2.minds["mind_corrupt"].traits == []
+
+    @pytest.mark.asyncio
+    async def test_forget_cleans_orphaned_sidecar(self):
+        """forget_mind removes the sidecar even when the collection is already gone."""
+        import os
+
+        server = MCPServer()
+        await server.mcp.call_tool(
+            "create_mind",
+            {
+                "mind_id": "mind_orphan",
+                "entity_id": "entity_orphan",
+                "config": {
+                    "traits": ["shy"],
+                    "memory_storage_path": self.CUSTOM_PATH,
+                },
+            },
+        )
+        sidecar = MCPServer._config_sidecar_path(self.CUSTOM_PATH, "mind_orphan")
+        assert os.path.isfile(sidecar)
+
+        server.minds["mind_orphan"].memory_store.drop_collection()
+        del server.minds["mind_orphan"]
+
+        result = parse_response(
+            await server.mcp.call_tool("forget_mind", {"mind_id": "mind_orphan"})
+        )
+        assert result["status"] == "not_found"
+        assert not os.path.isfile(sidecar)
+
+    @pytest.mark.asyncio
+    async def test_malformed_mind_id_returns_not_found_in_relink(self):
+        """relink_mind with path-separator mind_id returns not_found, not ValueError."""
+        server = MCPServer()
+        result = parse_response(
+            await server.mcp.call_tool(
+                "relink_mind",
+                {"mind_id": "a/b", "entity_id": "e1"},
+            )
+        )
+        assert result["status"] == "not_found"
 
 
 class TestDecideActionTelemetry:
