@@ -1770,20 +1770,35 @@ class TestConsolidationTokenSpendPayload:
 
     @pytest.mark.asyncio
     async def test_consolidation_response_includes_token_fields(self):
-        """Token spend fields are present and non-negative."""
+        """Token spend fields reflect real consolidation usage, not just zeros."""
+        from mind.cognitive_architecture.nodes.memory_consolidation.models import (
+            ConsolidationReport,
+        )
+        from mind.cognitive_architecture.state import StepTokenUsage
+
         server = MCPServer()
         await self._create_mind_with_memories(server)
+        mind = server.minds["mind_cs"]
+
+        known_usage = StepTokenUsage(
+            prompt_tokens=120, completion_tokens=30, total_tokens=150, model_calls=1
+        )
+
+        async def fake_consolidate():
+            mind.last_consolidation = ConsolidationReport(usage=known_usage)
+            day = (mind.last_simulation_time or 0) // 1440
+            mind.consolidation_spend = (day, 150)
+            return 2
+
+        mind.consolidate = fake_consolidate
 
         result = await server.mcp.call_tool("consolidate_memories", {"mind_id": "mind_cs"})
         response = parse_response(result)
 
         assert response["status"] == "success"
-        assert "input_tokens" in response
-        assert "output_tokens" in response
-        assert "total_tokens" in response
-        assert response["input_tokens"] >= 0
-        assert response["output_tokens"] >= 0
-        assert response["total_tokens"] >= 0
+        assert response["input_tokens"] == 120
+        assert response["output_tokens"] == 30
+        assert response["total_tokens"] == 150
 
     @pytest.mark.asyncio
     async def test_consolidation_response_budget_remaining_decreases(self):
@@ -1818,6 +1833,7 @@ class TestConsolidationTokenSpendPayload:
 
         assert response["status"] == "error"
         assert response["budget_ceiling"] == CONSOLIDATION_TOKEN_CEILING_PER_DAY
+        assert response["budget_remaining"] == CONSOLIDATION_TOKEN_CEILING_PER_DAY
         assert response["total_tokens"] == 0
 
     @pytest.mark.asyncio

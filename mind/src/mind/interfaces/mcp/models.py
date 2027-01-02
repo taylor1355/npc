@@ -214,7 +214,7 @@ class ConsolidationResponse(BaseModel):
 
     # Budget accounting against the unified daily ceiling.
     budget_ceiling: int = Field(default=CONSOLIDATION_TOKEN_CEILING_PER_DAY)
-    budget_remaining: int = 0
+    budget_remaining: int = Field(default=CONSOLIDATION_TOKEN_CEILING_PER_DAY)
     budget_exceeded: bool = False
 
 
