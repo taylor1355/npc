@@ -721,9 +721,18 @@ class MCPServer:
             """
             # Resident: rebind the FK in place. mind_id (PK) is the stable identity;
             # the driven entity can change across relinks.
+            # Exception: if the caller provides a world_epoch_id that differs from the
+            # resident mind's epoch, release the resident and fall through to rehydrate
+            # so VectorDBMemory's epoch check can discard stale memories (NPC-1432).
             if mind_id in self.minds:
-                self.minds[mind_id].entity_id = entity_id
-                return MindInfoResponse(status="relinked", mind_id=mind_id, entity_id=entity_id)
+                resident = self.minds[mind_id]
+                recorded_epoch = self.mind_configs.get(mind_id)
+                current_epoch = recorded_epoch.world_epoch_id if recorded_epoch else None
+                if world_epoch_id is not None and world_epoch_id != current_epoch:
+                    del self.minds[mind_id]
+                else:
+                    resident.entity_id = entity_id
+                    return MindInfoResponse(status="relinked", mind_id=mind_id, entity_id=entity_id)
 
             # Not resident: rehydrate from a retained collection if one survives.
             # The config must be the one this mind was CREATED with, not a freshly

@@ -589,6 +589,10 @@ class VectorDBMemory:
         existing = {c.name for c in self.client.list_collections()}
 
         if collection_name not in existing and staging_name in existing:
+            # A previous rebuild finished writing the staging collection, dropped the
+            # old one, and died before the rename. Staging is only ever promoted after
+            # it holds every row, so it is complete and finishing the rename is the
+            # whole recovery.
             logger.warning(
                 f"Recovering memory collection '{collection_name}': finishing an interrupted "
                 f"re-embed by promoting '{staging_name}'"
@@ -597,6 +601,8 @@ class VectorDBMemory:
             existing = {c.name for c in self.client.list_collections()}
 
         if collection_name not in existing:
+            # get_or_create rather than create: two stores opening one new name at once
+            # must both get a collection, as they did before the stamp existed.
             return self.client.get_or_create_collection(
                 name=collection_name, metadata=self._collection_metadata()
             )
@@ -620,10 +626,12 @@ class VectorDBMemory:
                     name=collection_name, metadata=self._collection_metadata()
                 )
 
-            if stored_epoch is None and collection.count() > 0:
-                return self._restamp_collection(collection)
-
-            if stored_epoch is None and collection.count() == 0:
+            if stored_epoch is None:
+                legacy_count = collection.count()
+                if legacy_count > 0:
+                    return self._restamp_collection(collection)
+                # Nothing to carry over, only a stamp to apply — and a stamp
+                # can only be applied at creation.
                 self.client.delete_collection(collection_name)
                 return self.client.create_collection(
                     name=collection_name, metadata=self._collection_metadata()
@@ -648,6 +656,11 @@ class VectorDBMemory:
         Preserves all data — ids, documents, metadatas, AND embeddings — so no
         re-encoding is needed. Uses the same staging-then-swap pattern as
         ``_reembed_collection`` for crash safety.
+
+        The staging collection's metadata preserves the stored embedding model
+        (if any) rather than blindly stamping ``self.embedding_model``, so the
+        embedding-model check that runs after restamp still fires when the models
+        disagree.
         """
         name = collection.name
         staging_name = f"{name}{REEMBED_SUFFIX}"
@@ -658,10 +671,14 @@ class VectorDBMemory:
             f"with world_epoch_id={self.world_epoch_id!r}"
         )
 
+        stored_metadata = collection.metadata or {}
+        written_by = stored_metadata.get(EMBEDDING_MODEL_KEY)
+        staging_meta = self._collection_metadata()
+        if written_by is not None:
+            staging_meta[EMBEDDING_MODEL_KEY] = written_by
+
         _delete_collection_if_exists(self.client, staging_name)
-        staging = self.client.create_collection(
-            name=staging_name, metadata=self._collection_metadata()
-        )
+        staging = self.client.create_collection(name=staging_name, metadata=staging_meta)
         try:
             copied = 0
             while copied < total:
