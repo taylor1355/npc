@@ -25,6 +25,7 @@ from mind.logging_config import get_logger
 
 from ..id_generator import IdGenerator
 from ..working_memory import FormedMemory
+from .bm25 import BM25Index
 from .models import ImportanceScore, Memory, VectorDBMetadata
 from .retrieval import (
     RetrievalContext,
@@ -519,12 +520,36 @@ class VectorDBMemory:
         # Get or create the collection, re-embedding it first when another model wrote it
         self.collection = self._open_collection(collection_name)
 
+        # In-memory lexical index rebuilt from the collection's stored documents.
+        self._bm25 = BM25Index()
+        self._rebuild_bm25()
+
     def _collection_metadata(self) -> dict[str, str]:
         """Metadata a collection is created with: cosine space, writing model, and epoch."""
         meta: dict[str, str] = {"hnsw:space": "cosine", EMBEDDING_MODEL_KEY: self.embedding_model}
         if self.world_epoch_id is not None:
             meta[WORLD_EPOCH_KEY] = self.world_epoch_id
         return meta
+
+    def _rebuild_bm25(self) -> None:
+        """Populate the BM25 index from all documents currently in the collection."""
+        total = self.collection.count()
+        if total == 0:
+            return
+        offset = 0
+        docs: list[tuple[str, str]] = []
+        while offset < total:
+            page = self.collection.get(
+                limit=REEMBED_BATCH_SIZE, offset=offset, include=["documents"]
+            )
+            ids = page["ids"]
+            if not ids:
+                break
+            for doc_id, doc in zip(ids, page["documents"]):
+                if doc is not None:
+                    docs.append((doc_id, doc))
+            offset += len(ids)
+        self._bm25.build(docs)
 
     def _encode(self, texts: str | list[str]) -> np.ndarray:
         """Embed one text or a list of them, applying the model's task prefix if it has one.
@@ -968,6 +993,7 @@ class VectorDBMemory:
             documents=[content],
             metadatas=[metadata_dict],
         )
+        self._bm25.add(memory_id, content)
 
         return memory
 
@@ -1032,6 +1058,37 @@ class VectorDBMemory:
                         distance=distance,
                     )
                 )
+
+        # BM25 lexical enrichment: surface proper nouns and keywords that
+        # dense retrieval may miss, then merge into the same candidate pool.
+        if collection_count > 0:
+            bm25_pool = candidate_pool_size(query.top_k, collection_count)
+            bm25_hits = self._bm25.query(query.query, top_k=bm25_pool)
+            novel_ids = [doc_id for doc_id, _ in bm25_hits if doc_id not in persisted_ids]
+            if novel_ids:
+                fetched = self.collection.get(
+                    ids=novel_ids, include=["documents", "metadatas", "embeddings"]
+                )
+                for fid, fdoc, fmeta, femb in zip(
+                    fetched["ids"],
+                    fetched["documents"],
+                    fetched["metadatas"],
+                    fetched["embeddings"],
+                ):
+                    persisted_ids.add(fid)
+                    dist = (
+                        _cosine_distance(query_vec, np.asarray(femb, dtype=np.float32))
+                        if femb is not None
+                        else None
+                    )
+                    candidates.append(
+                        ScoredCandidate(
+                            memory_id=fid,
+                            content=fdoc,
+                            metadata=VectorDBMetadata.model_validate(fmeta or {}),
+                            distance=dist,
+                        )
+                    )
 
         if unconsolidated:
             seen_daily_ids: set[str] = set()
@@ -1189,3 +1246,4 @@ class VectorDBMemory:
         self.collection = self.client.get_or_create_collection(
             name=collection_name, metadata=self._collection_metadata()
         )
+        self._bm25.clear()
