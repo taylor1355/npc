@@ -1512,6 +1512,35 @@ class TestWorldEpochIdWiring:
         assert server.minds["m_ep3"] is original_mind
         assert server.minds["m_ep3"].entity_id == "e_ep3_new"
 
+    @pytest.mark.asyncio
+    async def test_relink_with_new_epoch_restores_resident_on_not_found(self):
+        """When relink evicts the resident for a new epoch but finds no collection,
+        the evicted mind is restored and the response is not_found."""
+        server = MCPServer()
+        await server.mcp.call_tool(
+            "create_mind",
+            {
+                "mind_id": "m_ep4",
+                "entity_id": "e_ep4",
+                "config": {"traits": ["shy"], "world_epoch_id": "epoch_a"},
+            },
+        )
+        original = server.minds["m_ep4"]
+        original.memory_store.drop_collection()
+
+        result = parse_response(
+            await server.mcp.call_tool(
+                "relink_mind",
+                {
+                    "mind_id": "m_ep4",
+                    "entity_id": "e_ep4",
+                    "world_epoch_id": "epoch_b",
+                },
+            )
+        )
+        assert result["status"] == "not_found"
+        assert server.minds["m_ep4"] is original, "evicted resident must be restored on not_found"
+
 
 class TestDecideActionTelemetry:
     """decide_action reports what the decision cost (NPC-175).
