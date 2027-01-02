@@ -941,8 +941,11 @@ class TestWorldEpochStamp:
 
 @pytest.mark.asyncio
 class TestHybridBM25Search:
-    """Prove that BM25 lexical enrichment retrieves documents that dense-only
-    search misses — proper nouns, rare keywords, exact item names."""
+    """Smoke-test the hybrid BM25 + dense search path: proper-noun recall,
+    rare-keyword recall, BM25-independent identification, and tag-filter
+    compliance.  Dense embeddings handle rare tokens well, so these tests
+    verify the integrated path works rather than proving dense alone would
+    miss a target."""
 
     @pytest.fixture
     def memory_store(self):
@@ -1029,11 +1032,10 @@ class TestHybridBM25Search:
         SharedSystemClient.clear_system_cache()
 
     async def test_bm25_independently_identifies_exact_name(self, memory_store):
-        """BM25 independently identifies the exact-name target. Dense embeddings
-        also handle rare tokens well, so this test does not claim dense misses
-        the target — it proves BM25 is an independent recall path."""
-        from unittest.mock import patch
-
+        """The BM25 index independently identifies the target by exact keyword,
+        and the hybrid search path returns it.  Dense embeddings also handle
+        rare tokens well, so this is a smoke test for the integrated path,
+        not proof that dense alone would miss the target."""
         target_content = "Spoke with Thragnok about the enchanted crystal blade"
         memory_store.add_memory(content=target_content, importance=7.0, timestamp=100)
 
@@ -1055,24 +1057,18 @@ class TestHybridBM25Search:
 
         query = VectorDBQuery(query="Thragnok", top_k=3, current_simulation_time=200)
 
-        # BM25 independently finds the target by exact keyword.
+        # BM25 independently identifies the target by exact keyword.
         bm25_hits = memory_store._bm25.query("Thragnok", top_k=3)
-        bm25_ids = {doc_id for doc_id, _ in bm25_hits}
-        all_ids = memory_store.collection.get()["ids"]
-        target_id = None
-        for mid in all_ids:
-            doc = memory_store.collection.get(ids=[mid], include=["documents"])["documents"][0]
-            if "Thragnok" in doc:
-                target_id = mid
-                break
-        assert target_id is not None
-        assert target_id in bm25_ids, "BM25 should surface the exact-name target"
+        bm25_docs = {doc_id for doc_id, _ in bm25_hits}
+        target_doc = memory_store.collection.get(
+            where_document={"$contains": "Thragnok"}, include=["documents"]
+        )
+        assert target_doc["ids"], "Target document should exist in collection"
+        assert target_doc["ids"][0] in bm25_docs, (
+            "BM25 should independently find the exact-name target"
+        )
 
-        # With BM25 disabled, search still works but loses the BM25 enrichment path.
-        with patch.object(memory_store._bm25, "query", return_value=[]):
-            await memory_store.search(query)
-
-        # With BM25 enabled, hybrid search includes the target.
+        # Hybrid search returns the target.
         hybrid_results = await memory_store.search(query)
         assert any("Thragnok" in m.content for m in hybrid_results), (
             "Hybrid search should retrieve the exact-name target"
