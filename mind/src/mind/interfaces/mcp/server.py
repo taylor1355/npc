@@ -1,6 +1,7 @@
 """MCP server for mind management"""
 
 import asyncio
+import contextlib
 import json
 import os
 import time
@@ -288,9 +289,14 @@ class MCPServer:
         path = MCPServer._config_sidecar_path(config.memory_storage_path, mind_id)
         tmp_path = path + ".tmp"
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            f.write(config.model_dump_json(indent=2))
-        os.replace(tmp_path, path)
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                f.write(config.model_dump_json(indent=2))
+            os.replace(tmp_path, path)
+        except OSError:
+            with contextlib.suppress(OSError):
+                os.remove(tmp_path)
+            raise
 
     @staticmethod
     def _load_persisted_config(storage_path: str, mind_id: str) -> MindConfig | None:

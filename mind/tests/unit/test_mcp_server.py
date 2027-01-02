@@ -1912,6 +1912,29 @@ class TestPersistedConfigFidelity:
         )
         assert result["status"] == "not_found"
 
+    @pytest.mark.asyncio
+    async def test_persist_failure_leaves_no_registered_mind(self):
+        """If the sidecar write fails, create_mind raises and neither minds
+        nor mind_configs retains the id."""
+        server = MCPServer()
+        with patch("mind.interfaces.mcp.server.os.replace", side_effect=OSError("disk full")):
+            try:
+                await server.mcp.call_tool(
+                    "create_mind",
+                    {
+                        "mind_id": "mind_fail",
+                        "entity_id": "entity_fail",
+                        "config": {
+                            "traits": ["brave"],
+                            "memory_storage_path": self.CUSTOM_PATH,
+                        },
+                    },
+                )
+            except Exception:
+                pass
+        assert "mind_fail" not in server.minds
+        assert "mind_fail" not in server.mind_configs
+
 
 class TestDecideActionTelemetry:
     """decide_action reports what the decision cost (NPC-175).
