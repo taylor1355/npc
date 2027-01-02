@@ -545,7 +545,7 @@ class VectorDBMemory:
             ids = page["ids"]
             if not ids:
                 break
-            for doc_id, doc in zip(ids, page["documents"]):
+            for doc_id, doc in zip(ids, page["documents"], strict=True):
                 if doc is not None:
                     docs.append((doc_id, doc))
             offset += len(ids)

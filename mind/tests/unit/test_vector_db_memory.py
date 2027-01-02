@@ -1028,9 +1028,10 @@ class TestHybridBM25Search:
             assert len(results) == 1
         SharedSystemClient.clear_system_cache()
 
-    async def test_hybrid_beats_dense_only_on_exact_name(self, memory_store):
-        """Querying an exact invented name retrieves the target in hybrid mode
-        but NOT when BM25 is disabled — proving BM25 is the recall source."""
+    async def test_bm25_independently_identifies_exact_name(self, memory_store):
+        """BM25 independently identifies the exact-name target. Dense embeddings
+        also handle rare tokens well, so this test does not claim dense misses
+        the target — it proves BM25 is an independent recall path."""
         from unittest.mock import patch
 
         target_content = "Spoke with Thragnok about the enchanted crystal blade"
@@ -1054,25 +1055,28 @@ class TestHybridBM25Search:
 
         query = VectorDBQuery(query="Thragnok", top_k=3, current_simulation_time=200)
 
-        # With BM25 disabled, dense may still find the target (embeddings capture
-        # the unique token). Patch BM25.query to return [] to isolate the dense path.
+        # BM25 independently finds the target by exact keyword.
+        bm25_hits = memory_store._bm25.query("Thragnok", top_k=3)
+        bm25_ids = {doc_id for doc_id, _ in bm25_hits}
+        all_ids = memory_store.collection.get()["ids"]
+        target_id = None
+        for mid in all_ids:
+            doc = memory_store.collection.get(ids=[mid], include=["documents"])["documents"][0]
+            if "Thragnok" in doc:
+                target_id = mid
+                break
+        assert target_id is not None
+        assert target_id in bm25_ids, "BM25 should surface the exact-name target"
+
+        # With BM25 disabled, search still works but loses the BM25 enrichment path.
         with patch.object(memory_store._bm25, "query", return_value=[]):
             await memory_store.search(query)
 
-        # With BM25 enabled, the target must be in top 3.
+        # With BM25 enabled, hybrid search includes the target.
         hybrid_results = await memory_store.search(query)
-        hybrid_found = any("Thragnok" in m.content for m in hybrid_results)
-        assert hybrid_found, "Hybrid search should retrieve the exact-name target in top 3"
-
-        # The key proof: BM25 returns the target as a hit.
-        bm25_hits = memory_store._bm25.query("Thragnok", top_k=3)
-        bm25_ids = [doc_id for doc_id, _ in bm25_hits]
-        target_id = None
-        for m in hybrid_results:
-            if "Thragnok" in m.content:
-                target_id = m.id
-                break
-        assert target_id in bm25_ids, "BM25 should surface the exact-name target"
+        assert any("Thragnok" in m.content for m in hybrid_results), (
+            "Hybrid search should retrieve the exact-name target"
+        )
 
     async def test_bm25_respects_tag_filter(self, memory_store):
         """A BM25 hit without the required tag must NOT appear in results."""
