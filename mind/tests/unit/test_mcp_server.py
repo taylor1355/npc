@@ -1472,6 +1472,7 @@ class TestWorldEpochIdWiring:
             },
         )
         assert "m_ep2" in server.minds
+        original = server.minds["m_ep2"]
         result = await server.mcp.call_tool(
             "relink_mind",
             {
@@ -1483,7 +1484,9 @@ class TestWorldEpochIdWiring:
         response = parse_response(result)
         assert response["status"] == "relinked"
         rehydrated = server.minds["m_ep2"]
+        assert rehydrated is not original, "must be a new Mind instance, not the old resident"
         assert rehydrated.entity_id == "e_ep2_new"
+        assert server.mind_configs["m_ep2"].world_epoch_id == "new_epoch"
 
     @pytest.mark.asyncio
     async def test_relink_with_same_epoch_keeps_resident(self):

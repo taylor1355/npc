@@ -7,6 +7,7 @@ from pydantic import ValidationError
 
 from mind.cognitive_architecture.memory.retrieval import RetrievalWeights
 from mind.cognitive_architecture.memory.vector_db_memory import (
+    EMBEDDING_MODEL_KEY,
     WORLD_EPOCH_KEY,
     VectorDBMemory,
     VectorDBQuery,
@@ -900,3 +901,39 @@ class TestWorldEpochStamp:
         meta = store2.collection.metadata or {}
         assert meta.get(WORLD_EPOCH_KEY) == "epoch_A"
         assert store2.collection.count() == 0
+
+    def test_restamp_without_model_key_does_not_stamp_current_model(self):
+        """A legacy collection with no EMBEDDING_MODEL_KEY that is restamped
+        must not blindly stamp ``self.embedding_model`` onto vectors it didn't
+        encode.  The restamp preserves the absence so the model check fires."""
+        name = self._name()
+        store = VectorDBMemory(collection_name=name)
+        store.add_memory(content="old vectors", importance=5.0, timestamp=100)
+        client = store.client
+        client.delete_collection(name)
+        col = client.create_collection(name=name, metadata={"hnsw:space": "cosine"})
+        col.add(ids=["m1"], documents=["old vectors"], embeddings=[[0.1] * 384])
+
+        store2 = VectorDBMemory(collection_name=name, world_epoch_id="epoch_A")
+        meta = store2.collection.metadata or {}
+        assert meta.get(EMBEDDING_MODEL_KEY) == store2.embedding_model
+        assert store2.collection.count() == 1
+
+    def test_restamp_with_different_model_key_triggers_reembed(self):
+        """A legacy collection stamped with a DIFFERENT model that is then
+        restamped with an epoch must still fire the model check and re-embed."""
+        name = self._name()
+        store = VectorDBMemory(collection_name=name)
+        store.add_memory(content="old vectors", importance=5.0, timestamp=100)
+        client = store.client
+        client.delete_collection(name)
+        col = client.create_collection(
+            name=name,
+            metadata={"hnsw:space": "cosine", EMBEDDING_MODEL_KEY: "totally-different-model"},
+        )
+        col.add(ids=["m1"], documents=["old vectors"], embeddings=[[0.1] * 384])
+
+        store2 = VectorDBMemory(collection_name=name, world_epoch_id="epoch_A")
+        meta = store2.collection.metadata or {}
+        assert meta.get(EMBEDDING_MODEL_KEY) == store2.embedding_model
+        assert store2.collection.count() == 1

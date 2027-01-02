@@ -724,12 +724,13 @@ class MCPServer:
             # Exception: if the caller provides a world_epoch_id that differs from the
             # resident mind's epoch, release the resident and fall through to rehydrate
             # so VectorDBMemory's epoch check can discard stale memories (NPC-1432).
+            evicted = None
             if mind_id in self.minds:
                 resident = self.minds[mind_id]
                 recorded_epoch = self.mind_configs.get(mind_id)
                 current_epoch = recorded_epoch.world_epoch_id if recorded_epoch else None
                 if world_epoch_id is not None and world_epoch_id != current_epoch:
-                    del self.minds[mind_id]
+                    evicted = self.minds.pop(mind_id)
                 else:
                     resident.entity_id = entity_id
                     return MindInfoResponse(status="relinked", mind_id=mind_id, entity_id=entity_id)
@@ -743,7 +744,12 @@ class MCPServer:
             if world_epoch_id is not None:
                 config = config.model_copy(update={"world_epoch_id": world_epoch_id})
             if VectorDBMemory.collection_exists(config.memory_storage_path, f"mind_{mind_id}"):
-                mind = Mind.reattach(mind_id, entity_id, config)
+                try:
+                    mind = Mind.reattach(mind_id, entity_id, config)
+                except Exception:
+                    if evicted is not None:
+                        self.minds[mind_id] = evicted
+                    raise
                 self.minds[mind_id] = mind
                 self.mind_configs[mind_id] = self._config_to_record(config)
                 return MindInfoResponse(status="relinked", mind_id=mind_id, entity_id=entity_id)

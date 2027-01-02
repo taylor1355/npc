@@ -629,13 +629,18 @@ class VectorDBMemory:
             if stored_epoch is None:
                 legacy_count = collection.count()
                 if legacy_count > 0:
-                    return self._restamp_collection(collection)
-                # Nothing to carry over, only a stamp to apply — and a stamp
-                # can only be applied at creation.
-                self.client.delete_collection(collection_name)
-                return self.client.create_collection(
-                    name=collection_name, metadata=self._collection_metadata()
-                )
+                    collection = self._restamp_collection(collection)
+                    metadata = collection.metadata or {}
+                    # Fall through to the embedding-model check below so a
+                    # restamp that preserved the wrong (or absent) model stamp
+                    # still triggers a re-embed.
+                else:
+                    # Nothing to carry over, only a stamp to apply — and a stamp
+                    # can only be applied at creation.
+                    self.client.delete_collection(collection_name)
+                    return self.client.create_collection(
+                        name=collection_name, metadata=self._collection_metadata()
+                    )
 
         # --- Embedding-model validation -----------------------------------------
         written_by = metadata.get(EMBEDDING_MODEL_KEY)
@@ -657,10 +662,11 @@ class VectorDBMemory:
         re-encoding is needed. Uses the same staging-then-swap pattern as
         ``_reembed_collection`` for crash safety.
 
-        The staging collection's metadata preserves the stored embedding model
-        (if any) rather than blindly stamping ``self.embedding_model``, so the
-        embedding-model check that runs after restamp still fires when the models
-        disagree.
+        The staging collection's metadata is built from scratch (cosine space +
+        epoch) with the stored embedding model carried only when present, so an
+        unstamped collection stays unstamped. ``_open_collection`` falls through
+        to the embedding-model check after restamp, which triggers a re-embed
+        when the models disagree.
         """
         name = collection.name
         staging_name = f"{name}{REEMBED_SUFFIX}"
@@ -673,7 +679,9 @@ class VectorDBMemory:
 
         stored_metadata = collection.metadata or {}
         written_by = stored_metadata.get(EMBEDDING_MODEL_KEY)
-        staging_meta = self._collection_metadata()
+        staging_meta: dict[str, str] = {"hnsw:space": "cosine"}
+        if self.world_epoch_id is not None:
+            staging_meta[WORLD_EPOCH_KEY] = self.world_epoch_id
         if written_by is not None:
             staging_meta[EMBEDDING_MODEL_KEY] = written_by
 
