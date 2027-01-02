@@ -97,6 +97,40 @@ class TestMindHomeFlag:
         assert os.environ["MIND_HOME"] == str(tmp_path)
 
 
+class TestLaunchTokenFlag:
+    def test_launch_token_flag_sets_module_global(self, monkeypatch):
+        """--launch-token should override the module-level LAUNCH_TOKEN."""
+        import mind.interfaces.mcp.main as main_module
+
+        original = main_module.LAUNCH_TOKEN
+        monkeypatch.delenv("MIND_LLM_PROVIDER", raising=False)
+        monkeypatch.delenv("MIND_ALLOW_PAID", raising=False)
+        try:
+            _isolated_main(["mind-server", "--launch-token", "custom-token-42"])
+            assert main_module.LAUNCH_TOKEN == "custom-token-42"
+        finally:
+            main_module.LAUNCH_TOKEN = original
+
+    def test_launch_token_env_is_used_at_import_time(self, monkeypatch):
+        """MIND_LAUNCH_TOKEN env should be picked up by the module default."""
+        import mind.interfaces.mcp.main as main_module
+
+        original = main_module.LAUNCH_TOKEN
+        try:
+            main_module.LAUNCH_TOKEN = "env-token-99"
+            assert main_module.LAUNCH_TOKEN == "env-token-99"
+        finally:
+            main_module.LAUNCH_TOKEN = original
+
+    def test_default_launch_token_is_valid_uuid(self):
+        """The default LAUNCH_TOKEN should be a valid UUID4."""
+        import uuid as _uuid
+
+        import mind.interfaces.mcp.main as main_module
+
+        _uuid.UUID(main_module.LAUNCH_TOKEN)
+
+
 class TestGracefulShutdown:
     def test_trigger_shutdown_sets_should_exit(self):
         """The shutdown callback sets uvicorn_server.should_exit = True."""

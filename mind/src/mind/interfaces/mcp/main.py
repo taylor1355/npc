@@ -5,6 +5,7 @@ import asyncio
 import logging
 import os
 import time
+import uuid
 from collections import deque
 
 # Disable tqdm progress bars to prevent BrokenPipeError in SSE context
@@ -35,6 +36,12 @@ _uvicorn_server: "uvicorn.Server | None" = None
 
 # Track server start time for uptime calculations
 SERVER_START_TIME = time.time()
+
+# Unique token identifying this server instance.  Passed via
+# MIND_LAUNCH_TOKEN env or --launch-token flag; falls back to a random UUID.
+# Callers that know the token can include it in POST /shutdown so the server
+# rejects shutdown requests aimed at a different instance (409 Conflict).
+LAUNCH_TOKEN: str = os.environ.get("MIND_LAUNCH_TOKEN") or str(uuid.uuid4())
 
 
 class InMemoryLogHandler(logging.Handler):
@@ -104,12 +111,44 @@ def create_starlette_app(mcp_server, *, debug: bool = False) -> Starlette:
         """Health check endpoint for monitoring server status"""
         uptime = time.time() - SERVER_START_TIME
         return JSONResponse(
-            {"status": "healthy", "version": "1.0", "uptime_seconds": round(uptime, 2)},
+            {
+                "status": "healthy",
+                "version": "1.0",
+                "uptime_seconds": round(uptime, 2),
+                "launch_token": LAUNCH_TOKEN,
+            },
             status_code=200,
         )
 
-    async def shutdown_server(request):
-        """Shut down the MCP server via HTTP request"""
+    async def shutdown_server(request: Request):
+        """Shut down the MCP server via HTTP request.
+
+        Accepts an optional ``launch_token`` in the JSON body.  When provided,
+        the server refuses to shut down if the token does not match its own
+        (409 Conflict) — this prevents a concurrent-launch race where a second
+        process accidentally kills the first process's server.  Legacy callers
+        that send no body or omit the field are still accepted.
+        """
+        caller_token: str | None = None
+        body = await request.body()
+        if body:
+            try:
+                payload = await request.json()
+                caller_token = payload.get("launch_token")
+            except Exception:
+                pass
+
+        if caller_token is not None and caller_token != LAUNCH_TOKEN:
+            logger.warning(
+                "Shutdown refused: caller token %s does not match server token %s",
+                caller_token,
+                LAUNCH_TOKEN,
+            )
+            return JSONResponse(
+                {"error": "launch_token mismatch", "server_token": LAUNCH_TOKEN},
+                status_code=409,
+            )
+
         logger.info("Shutdown request received from client")
 
         def trigger_shutdown():
@@ -204,8 +243,19 @@ def main():
         default=None,
         help="Override MIND_HOME (credentials / config root)",
     )
+    parser.add_argument(
+        "--launch-token",
+        type=str,
+        default=None,
+        help="Unique token for this server instance (default: random UUID). "
+        "Reported in /health and checked by POST /shutdown to prevent "
+        "concurrent-launch races.",
+    )
     args = parser.parse_args()
 
+    global LAUNCH_TOKEN
+    if args.launch_token:
+        LAUNCH_TOKEN = args.launch_token
     if args.mind_home:
         os.environ["MIND_HOME"] = args.mind_home
     if args.data_dir:
