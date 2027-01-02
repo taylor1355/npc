@@ -1429,6 +1429,513 @@ class TestRecordedConfigFidelity:
         assert recorded.traits == ["curious"]
 
 
+class TestPersistedConfigFidelity:
+    """relink_mind after a server restart must rebuild a mind from the persisted
+    sidecar config, not a default-constructed one (NPC-1032).
+
+    TestRecordedConfigFidelity above covers the same-process eviction path.
+    This class covers the restart path: a fresh MCPServer with an empty mind_configs
+    map must recover full MindConfig fidelity from the JSON sidecar that create_mind
+    wrote alongside the ChromaDB storage.
+    """
+
+    CUSTOM_PATH = "./tmp/persist_chroma_db"
+
+    @pytest.fixture(autouse=True)
+    def _isolated_chroma(self, monkeypatch, tmp_path):
+        from chromadb.api.client import SharedSystemClient
+
+        SharedSystemClient.clear_system_cache()
+        monkeypatch.chdir(tmp_path)
+        yield
+        SharedSystemClient.clear_system_cache()
+
+    @pytest.mark.asyncio
+    async def test_relink_after_restart_restores_traits_and_personality(self):
+        """The restart case: a fresh server recovers traits and personality_dimensions
+        from the persisted sidecar, not from defaults."""
+        server1 = MCPServer()
+        await server1.mcp.call_tool(
+            "create_mind",
+            {
+                "mind_id": "mind_pt",
+                "entity_id": "entity_pt",
+                "config": {
+                    "traits": ["cautious", "witty"],
+                    "personality_dimensions": {"openness": 0.8, "neuroticism": 0.3},
+                    "memory_storage_path": self.CUSTOM_PATH,
+                },
+            },
+        )
+        del server1
+
+        server2 = MCPServer()
+        assert "mind_pt" not in server2.mind_configs
+
+        relink = parse_response(
+            await server2.mcp.call_tool(
+                "relink_mind",
+                {
+                    "mind_id": "mind_pt",
+                    "entity_id": "entity_pt_new",
+                    "memory_storage_path": self.CUSTOM_PATH,
+                },
+            )
+        )
+
+        assert relink["status"] == "relinked"
+        rehydrated = server2.minds["mind_pt"]
+        assert rehydrated.traits == ["cautious", "witty"]
+        assert rehydrated.personality_dimensions == {"openness": 0.8, "neuroticism": 0.3}
+
+    @pytest.mark.asyncio
+    async def test_relink_after_restart_restores_llm_model(self):
+        """llm_model round-trips through the sidecar so the rehydrated mind uses the
+        same reasoner it was configured with."""
+        custom_llm = "test-only/restart-llm"
+
+        with patch("mind.interfaces.mcp.mind.get_llm") as get_llm_mock:
+            server1 = MCPServer()
+            await server1.mcp.call_tool(
+                "create_mind",
+                {
+                    "mind_id": "mind_plm",
+                    "entity_id": "entity_plm",
+                    "config": {
+                        "traits": [],
+                        "llm_model": custom_llm,
+                        "memory_storage_path": self.CUSTOM_PATH,
+                    },
+                },
+            )
+            del server1
+
+            server2 = MCPServer()
+            assert "mind_plm" not in server2.mind_configs
+
+            get_llm_mock.reset_mock()
+            relink = parse_response(
+                await server2.mcp.call_tool(
+                    "relink_mind",
+                    {
+                        "mind_id": "mind_plm",
+                        "entity_id": "entity_plm",
+                        "memory_storage_path": self.CUSTOM_PATH,
+                    },
+                )
+            )
+
+        assert relink["status"] == "relinked"
+        assert server2.minds["mind_plm"].llm_model == custom_llm
+
+    @pytest.mark.asyncio
+    async def test_relink_after_restart_restores_embedding_model(self):
+        """embedding_model round-trips so the rehydrated store queries with the model
+        that wrote the stored vectors."""
+        custom_embed = "test-only-restart-embed"
+
+        with patch("mind.cognitive_architecture.memory.vector_db_memory.SentenceTransformer"):
+            server1 = MCPServer()
+            await server1.mcp.call_tool(
+                "create_mind",
+                {
+                    "mind_id": "mind_pem",
+                    "entity_id": "entity_pem",
+                    "config": {
+                        "traits": [],
+                        "embedding_model": custom_embed,
+                        "memory_storage_path": self.CUSTOM_PATH,
+                    },
+                },
+            )
+            del server1
+
+            server2 = MCPServer()
+            assert "mind_pem" not in server2.mind_configs
+
+            relink = parse_response(
+                await server2.mcp.call_tool(
+                    "relink_mind",
+                    {
+                        "mind_id": "mind_pem",
+                        "entity_id": "entity_pem",
+                        "memory_storage_path": self.CUSTOM_PATH,
+                    },
+                )
+            )
+
+        assert relink["status"] == "relinked"
+        assert server2.minds["mind_pem"].memory_store.embedding_model == custom_embed
+
+    @pytest.mark.asyncio
+    async def test_relink_after_restart_restores_remark_catalogue_and_dimensions(self):
+        """remark_catalogue and dimensions round-trip so a relinked mind keeps its
+        conversational grammar and graded dimension bands."""
+        from mind.cognitive_architecture.dimension_catalogue import DimensionCatalogue
+        from mind.cognitive_architecture.remark_catalogue import RemarkCatalogue
+
+        catalogue_data = {
+            "contract_version": 1,
+            "remarks": [{"key": "greet", "gloss": "Greeting"}],
+        }
+        dims_data = {
+            "contract_version": 1,
+            "dimensions": [
+                {
+                    "key": "mood",
+                    "parameter": "mood_value",
+                    "declaration_kind": "mood",
+                    "declaration_field": "mood_value",
+                    "low": 0.0,
+                    "high": 1.0,
+                    "bands": [
+                        {"name": "low", "low": 0.0, "high": 0.5},
+                        {"name": "high", "low": 0.5, "high": 1.0},
+                    ],
+                }
+            ],
+        }
+
+        server1 = MCPServer()
+        await server1.mcp.call_tool(
+            "create_mind",
+            {
+                "mind_id": "mind_prc",
+                "entity_id": "entity_prc",
+                "config": {
+                    "traits": ["stoic"],
+                    "memory_storage_path": self.CUSTOM_PATH,
+                    "remark_catalogue": catalogue_data,
+                    "dimensions": dims_data,
+                },
+            },
+        )
+        original_mind = server1.minds["mind_prc"]
+        assert original_mind.remark_catalogue is not None
+        assert original_mind.dimensions is not None
+        del server1
+
+        server2 = MCPServer()
+        relink = parse_response(
+            await server2.mcp.call_tool(
+                "relink_mind",
+                {
+                    "mind_id": "mind_prc",
+                    "entity_id": "entity_prc",
+                    "memory_storage_path": self.CUSTOM_PATH,
+                },
+            )
+        )
+
+        assert relink["status"] == "relinked"
+        rehydrated = server2.minds["mind_prc"]
+        assert rehydrated.remark_catalogue is not None
+        assert isinstance(rehydrated.remark_catalogue, RemarkCatalogue)
+        assert rehydrated.dimensions is not None
+        assert isinstance(rehydrated.dimensions, DimensionCatalogue)
+
+    @pytest.mark.asyncio
+    async def test_relink_after_restart_restores_retrieval_weights(self):
+        """Per-mind retrieval weights round-trip through the sidecar."""
+        weights = {"relevance": 2.0, "importance": 0.5, "recency": 1.0, "spatial": 0.0}
+
+        server1 = MCPServer()
+        await server1.mcp.call_tool(
+            "create_mind",
+            {
+                "mind_id": "mind_prw",
+                "entity_id": "entity_prw",
+                "config": {
+                    "traits": [],
+                    "memory_storage_path": self.CUSTOM_PATH,
+                    "retrieval_weights": weights,
+                },
+            },
+        )
+        del server1
+
+        server2 = MCPServer()
+        relink = parse_response(
+            await server2.mcp.call_tool(
+                "relink_mind",
+                {
+                    "mind_id": "mind_prw",
+                    "entity_id": "entity_prw",
+                    "memory_storage_path": self.CUSTOM_PATH,
+                },
+            )
+        )
+
+        assert relink["status"] == "relinked"
+        persisted = server2.mind_configs["mind_prw"]
+        assert persisted.retrieval_weights is not None
+        assert persisted.retrieval_weights.relevance == 2.0
+        assert persisted.retrieval_weights.spatial == 0.0
+
+    @pytest.mark.asyncio
+    async def test_forget_deletes_persisted_sidecar(self):
+        """forget_mind must delete the sidecar so a subsequent relink_mind on a
+        fresh server reports not_found rather than resurrecting a forgotten mind."""
+        import os
+
+        server1 = MCPServer()
+        await server1.mcp.call_tool(
+            "create_mind",
+            {
+                "mind_id": "mind_pf",
+                "entity_id": "entity_pf",
+                "config": {
+                    "traits": ["brave"],
+                    "memory_storage_path": self.CUSTOM_PATH,
+                },
+            },
+        )
+
+        sidecar = MCPServer._config_sidecar_path(self.CUSTOM_PATH, "mind_pf")
+        assert os.path.isfile(sidecar)
+
+        await server1.mcp.call_tool("forget_mind", {"mind_id": "mind_pf"})
+        assert not os.path.isfile(sidecar)
+
+    @pytest.mark.asyncio
+    async def test_cleanup_does_not_delete_persisted_sidecar(self):
+        """cleanup_mind retains the sidecar, just like it retains the collection."""
+        import os
+
+        server = MCPServer()
+        await server.mcp.call_tool(
+            "create_mind",
+            {
+                "mind_id": "mind_pc",
+                "entity_id": "entity_pc",
+                "config": {
+                    "traits": ["kind"],
+                    "memory_storage_path": self.CUSTOM_PATH,
+                },
+            },
+        )
+
+        sidecar = MCPServer._config_sidecar_path(self.CUSTOM_PATH, "mind_pc")
+        assert os.path.isfile(sidecar)
+
+        await server.mcp.call_tool("cleanup_mind", {"mind_id": "mind_pc"})
+        assert os.path.isfile(sidecar)
+
+    @pytest.mark.asyncio
+    async def test_sidecar_does_not_persist_seed_payload(self):
+        """The sidecar mirrors _config_to_record: it drops initial_long_term_memories
+        and initial_working_memory."""
+        server = MCPServer()
+        await server.mcp.call_tool(
+            "create_mind",
+            {
+                "mind_id": "mind_ps",
+                "entity_id": "entity_ps",
+                "config": {
+                    "traits": ["curious"],
+                    "memory_storage_path": self.CUSTOM_PATH,
+                    "initial_long_term_memories": ["a seeded memory"],
+                },
+            },
+        )
+
+        persisted = MCPServer._load_persisted_config(self.CUSTOM_PATH, "mind_ps")
+        assert persisted is not None
+        assert persisted.initial_long_term_memories == []
+        assert persisted.initial_working_memory is None
+        assert persisted.traits == ["curious"]
+
+    @pytest.mark.asyncio
+    async def test_all_config_fields_round_trip_across_restart(self):
+        """Comprehensive round-trip: every MindConfig field that _config_to_record
+        retains must survive a create -> restart -> relink cycle."""
+        full_config = {
+            "traits": ["methodical", "empathetic"],
+            "llm_model": "test-only/round-trip-llm",
+            "embedding_model": "test-only-round-trip-embed",
+            "memory_storage_path": self.CUSTOM_PATH,
+            "personality_dimensions": {"agreeableness": 0.7, "conscientiousness": 0.9},
+            "retrieval_weights": {
+                "relevance": 1.5,
+                "importance": 0.8,
+                "recency": 1.0,
+                "spatial": 0.3,
+            },
+            "remark_catalogue": {
+                "contract_version": 1,
+                "remarks": [{"key": "thank", "gloss": "Thanks"}],
+            },
+            "dimensions": {
+                "contract_version": 1,
+                "dimensions": [
+                    {
+                        "key": "energy",
+                        "parameter": "energy_level",
+                        "declaration_kind": "energy",
+                        "declaration_field": "energy_level",
+                        "low": 0.0,
+                        "high": 1.0,
+                        "bands": [
+                            {"name": "tired", "low": 0.0, "high": 0.5},
+                            {"name": "alert", "low": 0.5, "high": 1.0},
+                        ],
+                    }
+                ],
+            },
+        }
+
+        with (
+            patch("mind.cognitive_architecture.memory.vector_db_memory.SentenceTransformer"),
+            patch("mind.interfaces.mcp.mind.get_llm"),
+        ):
+            server1 = MCPServer()
+            await server1.mcp.call_tool(
+                "create_mind",
+                {"mind_id": "mind_rt", "entity_id": "entity_rt", "config": full_config},
+            )
+            del server1
+
+            server2 = MCPServer()
+            assert "mind_rt" not in server2.mind_configs
+
+            relink = parse_response(
+                await server2.mcp.call_tool(
+                    "relink_mind",
+                    {
+                        "mind_id": "mind_rt",
+                        "entity_id": "entity_rt_new",
+                        "memory_storage_path": self.CUSTOM_PATH,
+                    },
+                )
+            )
+
+        assert relink["status"] == "relinked"
+        rehydrated = server2.minds["mind_rt"]
+        assert rehydrated.traits == ["methodical", "empathetic"]
+        assert rehydrated.llm_model == "test-only/round-trip-llm"
+        assert rehydrated.memory_store.embedding_model == "test-only-round-trip-embed"
+        assert rehydrated.personality_dimensions == {"agreeableness": 0.7, "conscientiousness": 0.9}
+        assert rehydrated.remark_catalogue is not None
+        assert rehydrated.dimensions is not None
+
+        persisted = server2.mind_configs["mind_rt"]
+        assert persisted.retrieval_weights is not None
+        assert persisted.retrieval_weights.relevance == 1.5
+        assert persisted.retrieval_weights.spatial == 0.3
+
+    def test_path_traversal_mind_id_is_rejected(self):
+        """A mind_id containing path separators must not reach the filesystem."""
+        for bad_id in ["../../x", "foo/bar", "a\\b", "..\\etc"]:
+            with pytest.raises(ValueError, match="path separators"):
+                MCPServer._safe_sidecar_name(bad_id)
+
+    def test_double_dot_in_mind_id_is_accepted(self):
+        """A mind_id like 'a..b' is a valid name; only path separators are rejected."""
+        name = MCPServer._safe_sidecar_name("a..b")
+        assert name == "mind_config_a..b.json"
+
+    @pytest.mark.asyncio
+    async def test_corrupt_sidecar_falls_back_to_defaults(self):
+        """A corrupt sidecar logs a warning and relink degrades to case-2 defaults."""
+        import os
+
+        server1 = MCPServer()
+        await server1.mcp.call_tool(
+            "create_mind",
+            {
+                "mind_id": "mind_corrupt",
+                "entity_id": "entity_corrupt",
+                "config": {
+                    "traits": ["brave"],
+                    "memory_storage_path": self.CUSTOM_PATH,
+                },
+            },
+        )
+        sidecar = MCPServer._config_sidecar_path(self.CUSTOM_PATH, "mind_corrupt")
+        assert os.path.isfile(sidecar)
+        with open(sidecar, "w") as f:
+            f.write("{corrupt json!!")
+        del server1
+
+        server2 = MCPServer()
+        relink = parse_response(
+            await server2.mcp.call_tool(
+                "relink_mind",
+                {
+                    "mind_id": "mind_corrupt",
+                    "entity_id": "entity_corrupt",
+                    "memory_storage_path": self.CUSTOM_PATH,
+                },
+            )
+        )
+        assert relink["status"] == "relinked"
+        assert server2.minds["mind_corrupt"].traits == []
+
+    @pytest.mark.asyncio
+    async def test_forget_cleans_orphaned_sidecar(self):
+        """forget_mind removes the sidecar even when the collection is already gone."""
+        import os
+
+        server = MCPServer()
+        await server.mcp.call_tool(
+            "create_mind",
+            {
+                "mind_id": "mind_orphan",
+                "entity_id": "entity_orphan",
+                "config": {
+                    "traits": ["shy"],
+                    "memory_storage_path": self.CUSTOM_PATH,
+                },
+            },
+        )
+        sidecar = MCPServer._config_sidecar_path(self.CUSTOM_PATH, "mind_orphan")
+        assert os.path.isfile(sidecar)
+
+        server.minds["mind_orphan"].memory_store.drop_collection()
+        del server.minds["mind_orphan"]
+
+        result = parse_response(
+            await server.mcp.call_tool("forget_mind", {"mind_id": "mind_orphan"})
+        )
+        assert result["status"] == "not_found"
+        assert not os.path.isfile(sidecar)
+
+    @pytest.mark.asyncio
+    async def test_malformed_mind_id_returns_not_found_in_relink(self):
+        """relink_mind with path-separator mind_id returns not_found, not ValueError."""
+        server = MCPServer()
+        result = parse_response(
+            await server.mcp.call_tool(
+                "relink_mind",
+                {"mind_id": "a/b", "entity_id": "e1"},
+            )
+        )
+        assert result["status"] == "not_found"
+
+    @pytest.mark.asyncio
+    async def test_persist_failure_leaves_no_registered_mind(self):
+        """If the sidecar write fails, create_mind raises and neither minds
+        nor mind_configs retains the id."""
+        server = MCPServer()
+        with patch("mind.interfaces.mcp.server.os.replace", side_effect=OSError("disk full")):
+            try:
+                await server.mcp.call_tool(
+                    "create_mind",
+                    {
+                        "mind_id": "mind_fail",
+                        "entity_id": "entity_fail",
+                        "config": {
+                            "traits": ["brave"],
+                            "memory_storage_path": self.CUSTOM_PATH,
+                        },
+                    },
+                )
+            except Exception:
+                pass
+        assert "mind_fail" not in server.minds
+        assert "mind_fail" not in server.mind_configs
+
+
 class TestDecideActionTelemetry:
     """decide_action reports what the decision cost (NPC-175).
 
