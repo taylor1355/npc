@@ -1534,9 +1534,7 @@ class TestPersistedConfigFidelity:
         that wrote the stored vectors."""
         custom_embed = "test-only-restart-embed"
 
-        with patch(
-            "mind.cognitive_architecture.memory.vector_db_memory.SentenceTransformer"
-        ):
+        with patch("mind.cognitive_architecture.memory.vector_db_memory.SentenceTransformer"):
             server1 = MCPServer()
             await server1.mcp.call_tool(
                 "create_mind",
@@ -1757,7 +1755,12 @@ class TestPersistedConfigFidelity:
             "embedding_model": "test-only-round-trip-embed",
             "memory_storage_path": self.CUSTOM_PATH,
             "personality_dimensions": {"agreeableness": 0.7, "conscientiousness": 0.9},
-            "retrieval_weights": {"relevance": 1.5, "importance": 0.8, "recency": 1.0, "spatial": 0.3},
+            "retrieval_weights": {
+                "relevance": 1.5,
+                "importance": 0.8,
+                "recency": 1.0,
+                "spatial": 0.3,
+            },
             "remark_catalogue": {
                 "contract_version": 1,
                 "remarks": [{"key": "thank", "gloss": "Thanks"}],
@@ -1781,9 +1784,10 @@ class TestPersistedConfigFidelity:
             },
         }
 
-        with patch(
-            "mind.cognitive_architecture.memory.vector_db_memory.SentenceTransformer"
-        ), patch("mind.interfaces.mcp.mind.get_llm"):
+        with (
+            patch("mind.cognitive_architecture.memory.vector_db_memory.SentenceTransformer"),
+            patch("mind.interfaces.mcp.mind.get_llm"),
+        ):
             server1 = MCPServer()
             await server1.mcp.call_tool(
                 "create_mind",
@@ -1818,6 +1822,12 @@ class TestPersistedConfigFidelity:
         assert persisted.retrieval_weights is not None
         assert persisted.retrieval_weights.relevance == 1.5
         assert persisted.retrieval_weights.spatial == 0.3
+
+    def test_path_traversal_mind_id_is_rejected(self):
+        """A mind_id containing path separators or '..' must not reach the filesystem."""
+        for bad_id in ["../../x", "foo/bar", "a\\b", "..\\etc"]:
+            with pytest.raises(ValueError, match="path separators"):
+                MCPServer._safe_sidecar_name(bad_id)
 
 
 class TestDecideActionTelemetry:

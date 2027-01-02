@@ -210,7 +210,7 @@ class WorkingMemory(BaseModel):
 - **`relink_mind(mind_id, entity_id, memory_storage_path=None)`** - Re-bind a mind to a (possibly new) entity, rehydrating from the retained collection when it is no longer resident → `relinked` | `not_found`
 - **`forget_mind(mind_id, memory_storage_path=None)`** - Permanently delete the collection and drop the instance → `forgotten` | `not_found`. Not idempotent: a second forget returns `not_found`, since `forgotten` must never be claimed over memory that survived
 
-The server records each mind's creating `MindConfig` so relink/forget address the mind's own storage path and rehydrate it with its own `embedding_model`, traits, and personality rather than defaults. That record is process-local, so the optional `memory_storage_path` exists to locate a mind after a **server restart**; it restores addressability, not the rest of the config (NPC-1023).
+The server records each mind's creating `MindConfig` so relink/forget address the mind's own storage path and rehydrate it with its own `embedding_model`, traits, and personality rather than defaults. That record is a process-local cache backed by a JSON sidecar written at `create_mind` time (NPC-1032). Across a server restart the sidecar restores full config fidelity — traits, personality, llm_model, embedding_model, remark_catalogue, dimensions, and retrieval_weights. The optional `memory_storage_path` on `relink_mind`/`forget_mind` is the fallback for minds created before the sidecar feature, where it restores addressability but not fidelity.
 
 ### Resources
 

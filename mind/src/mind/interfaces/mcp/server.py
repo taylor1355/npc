@@ -127,10 +127,11 @@ def _extract_conversation_observations(
     conversations = []
     for event in events:
         if event.event_type == MindEventType.INTERACTION_OBSERVATION:
-            if not isinstance(event.payload, dict) or CONVERSATION_MARKER_FIELD not in event.payload:
-                logger.debug(
-                    f"[{entity_id}] Skipping non-conversation interaction observation"
-                )
+            if (
+                not isinstance(event.payload, dict)
+                or CONVERSATION_MARKER_FIELD not in event.payload
+            ):
+                logger.debug(f"[{entity_id}] Skipping non-conversation interaction observation")
                 continue
             try:
                 conv_obs = ConversationObservation.model_validate(event.payload)
@@ -253,9 +254,22 @@ class MCPServer:
         self._register_tools_and_resources()
 
     @staticmethod
+    def _safe_sidecar_name(mind_id: str) -> str:
+        """Derive a filesystem-safe sidecar filename from a mind_id.
+
+        Rejects ids containing path separators or '..' to prevent a
+        client-supplied mind_id from writing or deleting outside storage_path.
+        """
+        if ".." in mind_id or "/" in mind_id or "\\" in mind_id or os.sep in mind_id:
+            raise ValueError(
+                f"mind_id {mind_id!r} contains path separators or '..'; refusing sidecar operation"
+            )
+        return f"mind_config_{mind_id}.json"
+
+    @staticmethod
     def _config_sidecar_path(storage_path: str, mind_id: str) -> str:
         """Path to the persisted MindConfig JSON sidecar for a mind."""
-        return os.path.join(storage_path, f"mind_config_{mind_id}.json")
+        return os.path.join(storage_path, MCPServer._safe_sidecar_name(mind_id))
 
     @staticmethod
     def _persist_config_for(mind_id: str, config: MindConfig) -> None:
@@ -264,11 +278,17 @@ class MCPServer:
         The sidecar is what closes the fidelity gap across a server restart:
         without it, _config_for falls back to MindConfig(traits=[]) and the
         rehydrated mind is a personality-less stranger (NPC-1032).
+
+        The write is atomic (write to .tmp then os.replace) so a crash
+        mid-write cannot leave a truncated sidecar that _load_persisted_config
+        would parse as corrupt defaults.
         """
         path = MCPServer._config_sidecar_path(config.memory_storage_path, mind_id)
+        tmp_path = path + ".tmp"
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w", encoding="utf-8") as f:
+        with open(tmp_path, "w", encoding="utf-8") as f:
             f.write(config.model_dump_json(indent=2))
+        os.replace(tmp_path, path)
 
     @staticmethod
     def _load_persisted_config(storage_path: str, mind_id: str) -> MindConfig | None:
@@ -279,8 +299,11 @@ class MCPServer:
         try:
             with open(path, encoding="utf-8") as f:
                 return MindConfig.model_validate_json(f.read())
-        except Exception:
-            logger.warning(f"Failed to load persisted config from {path!r}; ignoring")
+        except (OSError, ValueError):
+            logger.warning(
+                f"Failed to load persisted config from {path!r}; ignoring",
+                exc_info=True,
+            )
             return None
 
     @staticmethod
@@ -352,9 +375,25 @@ class MCPServer:
         """
         recorded = self.mind_configs.get(mind_id)
         if recorded is not None:
+            # Compare normalized, so "./db", "db" and "db/" - the same directory spelled
+            # three ways - do not trip the warning. A diagnostic that cries wolf on a
+            # caller who agrees with the record gets filtered out by that client before
+            # the stale-path case it exists for ever arrives, which is worse than no
+            # warning at all.
+            #
+            # normpath is purely textual, and deliberately so: it collapses "." and
+            # redundant separators without touching the filesystem. It therefore does
+            # NOT equate a symlink with its target, does NOT account for
+            # case-insensitive filesystems, and does NOT equate a relative spelling with
+            # an absolute one. Those still produce a false warning; realpath would fix
+            # the first two at the cost of a filesystem call on every resolve, including
+            # for paths that may not exist.
             if memory_storage_path and os.path.normpath(memory_storage_path) != os.path.normpath(
                 recorded.memory_storage_path
             ):
+                # Discarding the caller's path silently would let a destructive
+                # forget_mind report success over a location the caller never named.
+                # The record still wins - this is diagnosable, not negotiable.
                 logger.warning(
                     f"Ignoring memory_storage_path={memory_storage_path!r} for {mind_id}: "
                     f"recorded config says {recorded.memory_storage_path!r}"
@@ -398,14 +437,18 @@ class MCPServer:
                 config: Cognitive configuration - traits, LLM settings, memory
                     settings, personality dimensions, initial state.
             """
+            self._safe_sidecar_name(mind_id)
             mind = Mind.from_config(mind_id, entity_id, config)
-            self.minds[mind_id] = mind
             # Remember how this mind was built - not just where it lives - so a later
             # relink/forget can address it and rehydrate it faithfully once it is no
             # longer resident (NPC-1023).
             recorded = self._config_to_record(config)
-            self.mind_configs[mind_id] = recorded
+            # Persist before registering: if the write fails (read-only disk,
+            # permissions) the caller gets an error rather than a half-registered
+            # mind whose sidecar is missing.
             self._persist_config_for(mind_id, recorded)
+            self.minds[mind_id] = mind
+            self.mind_configs[mind_id] = recorded
 
             return MindInfoResponse(status="created", mind_id=mind_id, entity_id=entity_id)
 
@@ -815,13 +858,15 @@ class MCPServer:
                 VectorDBMemory.delete_collection(storage_path, collection_name)
                 erased = True
 
+            # Always clean up the recorded config and sidecar on forget, even
+            # when the collection itself is already gone (the sidecar could be
+            # orphaned if, e.g., Chroma storage was wiped externally).
+            self.mind_configs.pop(mind_id, None)
+            self._delete_persisted_config(storage_path, mind_id)
+
             if not erased:
                 return MindInfoResponse(status="not_found", mind_id=mind_id, entity_id=entity_id)
 
-            # Only forget drops the recorded config - cleanup_mind must keep it so the
-            # retained collection stays addressable by a later relink.
-            self.mind_configs.pop(mind_id, None)
-            self._delete_persisted_config(storage_path, mind_id)
             return MindInfoResponse(status="forgotten", mind_id=mind_id, entity_id=entity_id)
 
         # === Resources ===
