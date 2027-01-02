@@ -336,8 +336,13 @@ def _cosine_distance(a: np.ndarray, b: np.ndarray) -> float:
 # it is rebuilt rather than stamped in place.
 EMBEDDING_MODEL_KEY = "embedding_model"
 
-# Suffix of the staging collection a re-embed builds beside the live one. Chroma's
-# collection names allow it, and it sorts beside its source in a listing.
+# Collection-metadata key recording which world epoch wrote a collection. A new
+# world/scenario run (or a restart that resets the game clock) mints a fresh epoch id
+# so stale memories with future timestamps never corrupt recency/EMA decay.
+WORLD_EPOCH_KEY = "world_epoch_id"
+
+# Suffix of the staging collection a re-embed or re-stamp builds beside the live one.
+# Chroma's collection names allow it, and it sorts beside its source in a listing.
 REEMBED_SUFFIX = "__reembed"
 
 # Rows read from the old collection, embedded, and written to the new one per round trip.
@@ -466,6 +471,7 @@ class VectorDBMemory:
         *,
         device: str | None = None,
         embedding_pool: EmbeddingModelPool | None = None,
+        world_epoch_id: str | None = None,
     ):
         """Initialize vector database memory component
 
@@ -480,6 +486,9 @@ class VectorDBMemory:
                 DEFAULT_RECENCY_REINFORCEMENT_ALPHA.
             device: Optional torch device passed to the shared EmbeddingModelPool.
             embedding_pool: Optional pool override (defaults to DEFAULT_EMBEDDING_POOL).
+            world_epoch_id: Opaque id for the current world/scenario epoch. When
+                provided, opening a collection stamped with a different epoch
+                discards the stale memories instead of inheriting them.
         """
         if not 0.0 <= recency_reinforcement_alpha <= 1.0:
             raise ValueError(
@@ -488,6 +497,7 @@ class VectorDBMemory:
                 "memory's anchor past the present or backwards past its own creation"
             )
         self.recency_reinforcement_alpha = recency_reinforcement_alpha
+        self.world_epoch_id = world_epoch_id
 
         # Initialize shared embedding model from pool. `self.encoder` is kept for
         # inspection (e.g. embedding dimension) and test identity checks only;
@@ -510,8 +520,11 @@ class VectorDBMemory:
         self.collection = self._open_collection(collection_name)
 
     def _collection_metadata(self) -> dict[str, str]:
-        """Metadata a collection is created with: cosine space plus the writing model."""
-        return {"hnsw:space": "cosine", EMBEDDING_MODEL_KEY: self.embedding_model}
+        """Metadata a collection is created with: cosine space, writing model, and epoch."""
+        meta: dict[str, str] = {"hnsw:space": "cosine", EMBEDDING_MODEL_KEY: self.embedding_model}
+        if self.world_epoch_id is not None:
+            meta[WORLD_EPOCH_KEY] = self.world_epoch_id
+        return meta
 
     def _encode(self, texts: str | list[str]) -> np.ndarray:
         """Embed one text or a list of them, applying the model's task prefix if it has one.
@@ -543,34 +556,39 @@ class VectorDBMemory:
         return query_vec
 
     def _open_collection(self, collection_name: str):
-        """Open the named collection, guaranteeing its vectors came from self.embedding_model.
+        """Open the named collection, validating epoch and embedding-model stamps.
 
-        A collection is only usable if the model that wrote its vectors is the one that
-        will embed the queries. Two ways to violate that fail very differently, and
-        neither may be left to chance:
-          - a different WIDTH (all-MiniLM-L6-v2's 384 against EmbeddingGemma 2's 768)
-            is refused by ChromaDB with InvalidDimension on the first query, which at
-            least announces itself;
-          - the same width from a different model is accepted and returns
-            nearest-neighbours that are meaningless, with nothing reporting it.
-        So the check is on the model's identity, not on the width: each collection is
-        created carrying EMBEDDING_MODEL_KEY, and a non-empty collection whose stamp is
-        absent (every collection written before the stamp existed) or names another
-        model is rebuilt from its stored documents via self._encode(). It is never
-        queried as is and never has new vectors appended beside the old ones.
+        **Epoch check** (only when ``self.world_epoch_id`` is active):
 
-        A rebuild is invisible to the caller apart from the time it takes: ids,
-        documents and metadata (importance, timestamps, recency anchors, tags) are
-        carried over verbatim, because only the vectors are a function of the model.
+        A collection stamped with a different ``world_epoch_id`` contains memories
+        from another world/scenario run — timestamps that are in this run's future
+        would corrupt recency decay and EMA reinforcement.  The mismatch cases:
+
+        +----------------+------------+------------------------------------------+
+        | stored epoch   | new epoch  | action                                   |
+        +----------------+------------+------------------------------------------+
+        | None           | None       | reuse (both sides legacy)                |
+        | None           | "abc"      | restamp — copy data to a new collection   |
+        |                |            | carrying the epoch (backward-safe adopt)  |
+        | "abc"          | None       | reuse (caller is epoch-unaware)           |
+        | "abc"          | "abc"      | reuse (match)                            |
+        | "abc"          | "xyz"      | reset — discard stale memories            |
+        +----------------+------------+------------------------------------------+
+
+        The epoch check runs BEFORE the embedding-model check: a mismatched epoch
+        discards all data, making a model rebuild pointless.
+
+        **Embedding-model check** (unchanged):
+
+        A collection is only usable if the model that wrote its vectors is the one
+        that will embed the queries. A non-empty collection whose stamp is absent
+        or names another model is rebuilt from its stored documents via
+        ``self._encode()``.
         """
         staging_name = f"{collection_name}{REEMBED_SUFFIX}"
         existing = {c.name for c in self.client.list_collections()}
 
         if collection_name not in existing and staging_name in existing:
-            # A previous rebuild finished writing the staging collection, dropped the
-            # old one, and died before the rename. Staging is only ever promoted after
-            # it holds every row, so it is complete and finishing the rename is the
-            # whole recovery.
             logger.warning(
                 f"Recovering memory collection '{collection_name}': finishing an interrupted "
                 f"re-embed by promoting '{staging_name}'"
@@ -579,26 +597,103 @@ class VectorDBMemory:
             existing = {c.name for c in self.client.list_collections()}
 
         if collection_name not in existing:
-            # get_or_create rather than create: two stores opening one new name at once
-            # must both get a collection, as they did before the stamp existed.
             return self.client.get_or_create_collection(
                 name=collection_name, metadata=self._collection_metadata()
             )
 
         collection = self.client.get_collection(collection_name)
-        written_by = (collection.metadata or {}).get(EMBEDDING_MODEL_KEY)
+        metadata = collection.metadata or {}
+
+        # --- Epoch validation ---------------------------------------------------
+        if self.world_epoch_id is not None:
+            stored_epoch = metadata.get(WORLD_EPOCH_KEY)
+            if stored_epoch is not None and stored_epoch != self.world_epoch_id:
+                count = collection.count()
+                logger.warning(
+                    f"Epoch mismatch for collection '{collection_name}': "
+                    f"stored={stored_epoch!r}, current={self.world_epoch_id!r}. "
+                    f"Discarding {count} stale memories from previous epoch."
+                )
+                self.client.delete_collection(collection_name)
+                _delete_collection_if_exists(self.client, staging_name)
+                return self.client.create_collection(
+                    name=collection_name, metadata=self._collection_metadata()
+                )
+
+            if stored_epoch is None and collection.count() > 0:
+                return self._restamp_collection(collection)
+
+            if stored_epoch is None and collection.count() == 0:
+                self.client.delete_collection(collection_name)
+                return self.client.create_collection(
+                    name=collection_name, metadata=self._collection_metadata()
+                )
+
+        # --- Embedding-model validation -----------------------------------------
+        written_by = metadata.get(EMBEDDING_MODEL_KEY)
         if written_by == self.embedding_model:
             return collection
 
         if collection.count() == 0:
-            # Nothing to carry over, only a stamp to apply - and a stamp can only be
-            # applied at creation.
             self.client.delete_collection(collection_name)
             return self.client.create_collection(
                 name=collection_name, metadata=self._collection_metadata()
             )
 
         return self._reembed_collection(collection, written_by)
+
+    def _restamp_collection(self, collection):
+        """Copy a legacy collection (no epoch stamp) to a new one carrying the epoch.
+
+        Preserves all data — ids, documents, metadatas, AND embeddings — so no
+        re-encoding is needed. Uses the same staging-then-swap pattern as
+        ``_reembed_collection`` for crash safety.
+        """
+        name = collection.name
+        staging_name = f"{name}{REEMBED_SUFFIX}"
+        total = collection.count()
+        started = time.monotonic()
+        logger.info(
+            f"Restamping memory collection '{name}' ({total} memories) "
+            f"with world_epoch_id={self.world_epoch_id!r}"
+        )
+
+        _delete_collection_if_exists(self.client, staging_name)
+        staging = self.client.create_collection(
+            name=staging_name, metadata=self._collection_metadata()
+        )
+        try:
+            copied = 0
+            while copied < total:
+                page = collection.get(
+                    limit=REEMBED_BATCH_SIZE,
+                    offset=copied,
+                    include=["documents", "metadatas", "embeddings"],
+                )
+                ids = page["ids"]
+                if not ids:
+                    break
+                self._add_rows(
+                    staging, ids, page["embeddings"], page["documents"], page["metadatas"]
+                )
+                copied += len(ids)
+
+            if staging.count() != total:
+                raise RuntimeError(
+                    f"Restamping collection '{name}' wrote {staging.count()} of {total} "
+                    "memories. The collection was left unchanged."
+                )
+        except Exception:
+            _delete_collection_if_exists(self.client, staging_name)
+            raise
+
+        self.client.delete_collection(name)
+        staging.modify(name=name)
+        logger.info(
+            f"Restamped memory collection '{name}': {total} memories in "
+            f"{time.monotonic() - started:.1f}s"
+        )
+        return staging
 
     def _reembed_collection(self, collection, written_by: str | None):
         """Rebuild `collection` via self._encode() and return the replacement.

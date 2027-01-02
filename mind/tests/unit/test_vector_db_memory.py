@@ -7,6 +7,7 @@ from pydantic import ValidationError
 
 from mind.cognitive_architecture.memory.retrieval import RetrievalWeights
 from mind.cognitive_architecture.memory.vector_db_memory import (
+    WORLD_EPOCH_KEY,
     VectorDBMemory,
     VectorDBQuery,
 )
@@ -766,3 +767,136 @@ class TestClearGuards:
         assert store.collection.count() == 0
         store.add_memory(content="written after the race", importance=5.0)
         assert store.collection.count() == 1
+
+
+@pytest.mark.usefixtures("isolated_chroma")
+class TestWorldEpochStamp:
+    """NPC-1432: world_epoch_id stamps prevent stale-memory corruption across
+    scenario restarts.
+
+    Every test here constructs its own in-memory stores from scratch — epoch
+    validation lives in ``_open_collection``, which fires at construction, so
+    the act of creating a second store against the same client/name IS the test.
+    """
+
+    def _name(self) -> str:
+        return f"epoch_test_{uuid.uuid4().hex[:12]}"
+
+    def test_matching_epoch_reuses_collection(self):
+        """Same epoch → memories persist across reopens."""
+        name = self._name()
+        store = VectorDBMemory(collection_name=name, world_epoch_id="epoch_A")
+        store.add_memory(content="forged a sword", importance=7.0, timestamp=100)
+        assert store.collection.count() == 1
+
+        store2 = VectorDBMemory(collection_name=name, world_epoch_id="epoch_A")
+        assert store2.collection.count() == 1
+
+    def test_mismatched_epoch_discards_stale_memories(self):
+        """Different epoch → old memories are gone, collection is empty."""
+        name = self._name()
+        store = VectorDBMemory(collection_name=name, world_epoch_id="epoch_A")
+        store.add_memory(content="old world memory", importance=5.0, timestamp=50000)
+        assert store.collection.count() == 1
+
+        store2 = VectorDBMemory(collection_name=name, world_epoch_id="epoch_B")
+        assert store2.collection.count() == 0, "memories from a previous epoch must be discarded"
+
+    def test_epoch_stored_in_collection_metadata(self):
+        """The epoch is readable from the collection's metadata."""
+        name = self._name()
+        store = VectorDBMemory(collection_name=name, world_epoch_id="epoch_X")
+        meta = store.collection.metadata or {}
+        assert meta.get(WORLD_EPOCH_KEY) == "epoch_X"
+
+    def test_no_epoch_provided_reuses_any_collection(self):
+        """A caller without world_epoch_id always reuses (backward compat)."""
+        name = self._name()
+        store = VectorDBMemory(collection_name=name, world_epoch_id="epoch_A")
+        store.add_memory(content="from epoch A", importance=5.0)
+
+        store2 = VectorDBMemory(collection_name=name)
+        assert store2.collection.count() == 1, (
+            "an epoch-unaware caller must not lose existing memories"
+        )
+
+    def test_both_no_epoch_reuses_collection(self):
+        """Both legacy (no epoch) → memories persist."""
+        name = self._name()
+        store = VectorDBMemory(collection_name=name)
+        store.add_memory(content="legacy memory", importance=5.0)
+
+        store2 = VectorDBMemory(collection_name=name)
+        assert store2.collection.count() == 1
+
+    def test_legacy_collection_restamped_on_first_epoch(self):
+        """A legacy collection (no epoch) opened with an epoch is restamped:
+        data is preserved AND the epoch is now recorded in metadata."""
+        name = self._name()
+        store = VectorDBMemory(collection_name=name)
+        store.add_memory(content="legacy memory", importance=5.0, timestamp=100)
+        assert store.collection.count() == 1
+
+        store2 = VectorDBMemory(collection_name=name, world_epoch_id="epoch_A")
+        assert store2.collection.count() == 1, "data must survive restamping"
+        meta = store2.collection.metadata or {}
+        assert meta.get(WORLD_EPOCH_KEY) == "epoch_A", (
+            "the legacy collection must now carry the epoch stamp"
+        )
+
+    def test_restamped_collection_then_epoch_change_discards(self):
+        """Full lifecycle: legacy → restamp with epoch_A → reopen with epoch_B
+        must discard, because the restamp wrote epoch_A into metadata."""
+        name = self._name()
+        store = VectorDBMemory(collection_name=name)
+        store.add_memory(content="legacy memory", importance=5.0)
+
+        store2 = VectorDBMemory(collection_name=name, world_epoch_id="epoch_A")
+        assert store2.collection.count() == 1
+
+        store3 = VectorDBMemory(collection_name=name, world_epoch_id="epoch_B")
+        assert store3.collection.count() == 0, (
+            "after restamping, an epoch change must discard stale memories"
+        )
+
+    def test_epoch_mismatch_then_new_memories_work(self):
+        """After an epoch reset, the new collection accepts writes normally."""
+        name = self._name()
+        store = VectorDBMemory(collection_name=name, world_epoch_id="epoch_A")
+        store.add_memory(content="old", importance=5.0, timestamp=50000)
+
+        store2 = VectorDBMemory(collection_name=name, world_epoch_id="epoch_B")
+        assert store2.collection.count() == 0
+        store2.add_memory(content="new world memory", importance=8.0, timestamp=10)
+        assert store2.collection.count() == 1
+
+    @pytest.mark.asyncio
+    async def test_epoch_mismatch_prevents_future_timestamp_corruption(self):
+        """The motivating bug: a retained collection from a previous epoch has
+        memories with future timestamps relative to the restarted game clock.
+        After epoch reset, those memories are gone and cannot corrupt recency."""
+        name = self._name()
+        store = VectorDBMemory(collection_name=name, world_epoch_id="epoch_A")
+        store.add_memory(content="epic battle at the fort", importance=9.0, timestamp=100_000)
+        assert store.collection.count() == 1
+
+        store2 = VectorDBMemory(collection_name=name, world_epoch_id="epoch_B")
+        store2.add_memory(content="woke up in the village", importance=5.0, timestamp=10)
+
+        results = await store2.search(
+            VectorDBQuery(query="battle", top_k=5, current_simulation_time=10)
+        )
+        assert not any("epic battle" in m.content for m in results), (
+            "stale memories from a previous epoch must not appear in search"
+        )
+
+    def test_empty_legacy_collection_gets_stamped(self):
+        """An empty collection without an epoch is deleted and recreated with
+        the epoch stamp, not restamped (no data to copy)."""
+        name = self._name()
+        VectorDBMemory(collection_name=name)
+
+        store2 = VectorDBMemory(collection_name=name, world_epoch_id="epoch_A")
+        meta = store2.collection.metadata or {}
+        assert meta.get(WORLD_EPOCH_KEY) == "epoch_A"
+        assert store2.collection.count() == 0
