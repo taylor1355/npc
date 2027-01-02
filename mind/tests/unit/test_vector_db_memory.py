@@ -937,3 +937,171 @@ class TestWorldEpochStamp:
         meta = store2.collection.metadata or {}
         assert meta.get(EMBEDDING_MODEL_KEY) == store2.embedding_model
         assert store2.collection.count() == 1
+
+
+@pytest.mark.asyncio
+class TestHybridBM25Search:
+    """Smoke-test the hybrid BM25 + dense search path: proper-noun recall,
+    rare-keyword recall, BM25-independent identification, and tag-filter
+    compliance.  Dense embeddings handle rare tokens well, so these tests
+    verify the integrated path works rather than proving dense alone would
+    miss a target."""
+
+    @pytest.fixture
+    def memory_store(self):
+        from chromadb.api.client import SharedSystemClient
+
+        SharedSystemClient.clear_system_cache()
+        store = VectorDBMemory(collection_name=f"test_hybrid_{uuid.uuid4().hex[:12]}")
+        yield store
+        SharedSystemClient.clear_system_cache()
+
+    async def test_proper_noun_recall(self, memory_store):
+        """A made-up proper noun that dense embeddings subword-split should
+        still be retrievable by exact name."""
+        memory_store.add_memory(
+            content="Met Zarvindel the potion merchant at the eastern bazaar",
+            importance=6.0,
+            timestamp=100,
+        )
+        for i in range(30):
+            memory_store.add_memory(
+                content=f"Walked through the market and bought supplies (trip {i})",
+                importance=5.0,
+                timestamp=100 + i,
+            )
+
+        results = await memory_store.search(
+            VectorDBQuery(query="Zarvindel", top_k=3, current_simulation_time=200)
+        )
+        assert any("Zarvindel" in m.content for m in results), (
+            "BM25 should surface the proper noun even when dense search misses it"
+        )
+
+    async def test_rare_keyword_recall(self, memory_store):
+        """A rare technical keyword buried among semantically-similar memories."""
+        memory_store.add_memory(
+            content="The adamantium ingot can only be smelted at extremely high temperatures",
+            importance=7.0,
+            timestamp=100,
+        )
+        for i in range(30):
+            memory_store.add_memory(
+                content=f"Smelted iron ore into ingots at the forge (batch {i})",
+                importance=5.0,
+                timestamp=100 + i,
+            )
+
+        results = await memory_store.search(
+            VectorDBQuery(query="adamantium", top_k=3, current_simulation_time=200)
+        )
+        assert any("adamantium" in m.content for m in results), (
+            "BM25 should surface the rare keyword"
+        )
+
+    async def test_bm25_index_survives_clear(self, memory_store):
+        """After clear(), the BM25 index should be empty too."""
+        memory_store.add_memory(content="A unique keyword xylophone", importance=5.0)
+        memory_store.clear()
+
+        assert memory_store._bm25.doc_count == 0
+
+        memory_store.add_memory(content="Something completely different", importance=5.0)
+        results = await memory_store.search(VectorDBQuery(query="xylophone", top_k=5))
+        assert not any("xylophone" in m.content for m in results)
+
+    async def test_bm25_index_rebuilt_on_open(self):
+        """Reopening a persisted collection should rebuild the BM25 index."""
+        import tempfile
+
+        from chromadb.api.client import SharedSystemClient
+
+        SharedSystemClient.clear_system_cache()
+        name = f"test_rebuild_{uuid.uuid4().hex[:12]}"
+        # ignore_cleanup_errors: Windows holds chroma.sqlite3 open after del
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            store1 = VectorDBMemory(collection_name=name, storage_path=tmp)
+            store1.add_memory(content="Gorblax the warrior was here", importance=5.0)
+            del store1
+
+            SharedSystemClient.clear_system_cache()
+            store2 = VectorDBMemory(collection_name=name, storage_path=tmp)
+            assert store2._bm25.doc_count == 1
+            results = store2._bm25.query("Gorblax")
+            assert len(results) == 1
+        SharedSystemClient.clear_system_cache()
+
+    async def test_bm25_independently_identifies_exact_name(self, memory_store):
+        """The BM25 index independently identifies the target by exact keyword,
+        and the hybrid search path returns it.  Dense embeddings also handle
+        rare tokens well, so this is a smoke test for the integrated path,
+        not proof that dense alone would miss the target."""
+        target_content = "Spoke with Thragnok about the enchanted crystal blade"
+        memory_store.add_memory(content=target_content, importance=7.0, timestamp=100)
+
+        distractors = [
+            "The crystal formations in the cave were beautiful",
+            "A blade of grass swayed in the wind near the river",
+            "The enchantment on the ring faded over time",
+            "Spoke with the village elder about crop prices",
+            "The merchant sold various blades and shields",
+        ]
+        for i, text in enumerate(distractors):
+            memory_store.add_memory(content=text, importance=5.0, timestamp=100 + i)
+        for i in range(25):
+            memory_store.add_memory(
+                content=f"Routine patrol through the village streets (round {i})",
+                importance=4.0,
+                timestamp=110 + i,
+            )
+
+        query = VectorDBQuery(query="Thragnok", top_k=3, current_simulation_time=200)
+
+        # BM25 independently identifies the target by exact keyword.
+        bm25_hits = memory_store._bm25.query("Thragnok", top_k=3)
+        bm25_docs = {doc_id for doc_id, _ in bm25_hits}
+        target_doc = memory_store.collection.get(
+            where_document={"$contains": "Thragnok"}, include=["documents"]
+        )
+        assert target_doc["ids"], "Target document should exist in collection"
+        assert target_doc["ids"][0] in bm25_docs, (
+            "BM25 should independently find the exact-name target"
+        )
+
+        # Hybrid search returns the target.
+        hybrid_results = await memory_store.search(query)
+        assert any("Thragnok" in m.content for m in hybrid_results), (
+            "Hybrid search should retrieve the exact-name target"
+        )
+
+    async def test_bm25_respects_tag_filter(self, memory_store):
+        """A BM25 hit without the required tag must NOT appear in results."""
+        memory_store.add_memory(
+            content="Zarvindel sold a rare potion at the bazaar",
+            importance=7.0,
+            timestamp=100,
+        )
+        memory_store.add_memory(
+            content="Zarvindel the wizard cast a spell",
+            importance=7.0,
+            timestamp=100,
+            tags=["recipe"],
+        )
+        for i in range(30):
+            memory_store.add_memory(
+                content=f"Walked the market streets (trip {i})",
+                importance=5.0,
+                timestamp=100 + i,
+                tags=["recipe"],
+            )
+
+        results = await memory_store.search(
+            VectorDBQuery(
+                query="Zarvindel",
+                top_k=5,
+                current_simulation_time=200,
+                tags=["recipe"],
+            )
+        )
+        for m in results:
+            assert "bazaar" not in m.content, "Untagged BM25 hit must not bypass the tag filter"
