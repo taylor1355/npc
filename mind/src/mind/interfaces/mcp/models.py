@@ -35,6 +35,12 @@ class MindConfig(BaseModel):
     embedding_model: str = DEFAULT_EMBEDDING_MODEL
     memory_storage_path: str = DEFAULT_MEMORY_STORAGE_PATH
 
+    # Opaque id for the current world/scenario epoch (NPC-1432). The simulation mints
+    # a fresh one on each new game / scenario restart and passes it via create_mind.
+    # A retained collection stamped with a different epoch is discarded on relink so
+    # future-timestamped memories never corrupt recency decay.
+    world_epoch_id: str | None = None
+
     # Per-mind override of the memory retrieval weights. None uses the shipped
     # defaults (Park's equal weights). Additive with a default, so existing
     # create_mind payloads are unaffected; the simulation-side serializer needs

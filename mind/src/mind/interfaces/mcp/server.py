@@ -127,10 +127,11 @@ def _extract_conversation_observations(
     conversations = []
     for event in events:
         if event.event_type == MindEventType.INTERACTION_OBSERVATION:
-            if not isinstance(event.payload, dict) or CONVERSATION_MARKER_FIELD not in event.payload:
-                logger.debug(
-                    f"[{entity_id}] Skipping non-conversation interaction observation"
-                )
+            if (
+                not isinstance(event.payload, dict)
+                or CONVERSATION_MARKER_FIELD not in event.payload
+            ):
+                logger.debug(f"[{entity_id}] Skipping non-conversation interaction observation")
                 continue
             try:
                 conv_obs = ConversationObservation.model_validate(event.payload)
@@ -689,6 +690,7 @@ class MCPServer:
             mind_id: str,
             entity_id: str,
             memory_storage_path: str | None = None,
+            world_epoch_id: str | None = None,
             ctx: Context = None,
         ) -> MindInfoResponse:
             """Re-bind a mind to a (possibly new) driven entity, rehydrating if needed.
@@ -713,12 +715,25 @@ class MCPServer:
                     probing the default path, so an older client stays compatible.
                     Supplying it restores addressability but not the rest of the
                     creating config - see _config_for.
+                world_epoch_id: The current world/scenario epoch (NPC-1432). When
+                    provided, overrides the recorded config's epoch so a scenario
+                    restart can signal that stale memories should be discarded.
             """
             # Resident: rebind the FK in place. mind_id (PK) is the stable identity;
             # the driven entity can change across relinks.
+            # Exception: if the caller provides a world_epoch_id that differs from the
+            # resident mind's epoch, release the resident and fall through to rehydrate
+            # so VectorDBMemory's epoch check can discard stale memories (NPC-1432).
+            evicted = None
             if mind_id in self.minds:
-                self.minds[mind_id].entity_id = entity_id
-                return MindInfoResponse(status="relinked", mind_id=mind_id, entity_id=entity_id)
+                resident = self.minds[mind_id]
+                recorded_epoch = self.mind_configs.get(mind_id)
+                current_epoch = recorded_epoch.world_epoch_id if recorded_epoch else None
+                if world_epoch_id is not None and world_epoch_id != current_epoch:
+                    evicted = self.minds.pop(mind_id)
+                else:
+                    resident.entity_id = entity_id
+                    return MindInfoResponse(status="relinked", mind_id=mind_id, entity_id=entity_id)
 
             # Not resident: rehydrate from a retained collection if one survives.
             # The config must be the one this mind was CREATED with, not a freshly
@@ -726,12 +741,21 @@ class MCPServer:
             # rebuild the mind - most sharply embedding_model, which must match the
             # model that wrote the stored vectors. See self.mind_configs.
             config = self._config_for(mind_id, memory_storage_path)
+            if world_epoch_id is not None:
+                config = config.model_copy(update={"world_epoch_id": world_epoch_id})
             if VectorDBMemory.collection_exists(config.memory_storage_path, f"mind_{mind_id}"):
-                mind = Mind.reattach(mind_id, entity_id, config)
+                try:
+                    mind = Mind.reattach(mind_id, entity_id, config)
+                except Exception:
+                    if evicted is not None:
+                        self.minds[mind_id] = evicted
+                    raise
                 self.minds[mind_id] = mind
                 self.mind_configs[mind_id] = self._config_to_record(config)
                 return MindInfoResponse(status="relinked", mind_id=mind_id, entity_id=entity_id)
 
+            if evicted is not None:
+                self.minds[mind_id] = evicted
             return MindInfoResponse(status="not_found", mind_id=mind_id, entity_id=entity_id)
 
         @self.mcp.tool()

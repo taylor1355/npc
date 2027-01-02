@@ -1429,6 +1429,119 @@ class TestRecordedConfigFidelity:
         assert recorded.traits == ["curious"]
 
 
+class TestWorldEpochIdWiring:
+    """world_epoch_id threads from MindConfig through to VectorDBMemory (NPC-1432)."""
+
+    @pytest.fixture(autouse=True)
+    def _isolated_chroma(self, monkeypatch, tmp_path):
+        from chromadb.api.client import SharedSystemClient
+
+        SharedSystemClient.clear_system_cache()
+        monkeypatch.chdir(tmp_path)
+        yield
+        SharedSystemClient.clear_system_cache()
+
+    @pytest.mark.asyncio
+    async def test_create_mind_threads_epoch_to_collection(self):
+        """create_mind passes world_epoch_id to VectorDBMemory."""
+        from mind.cognitive_architecture.memory.vector_db_memory import WORLD_EPOCH_KEY
+
+        server = MCPServer()
+        await server.mcp.call_tool(
+            "create_mind",
+            {
+                "mind_id": "m_ep",
+                "entity_id": "e_ep",
+                "config": {"traits": [], "world_epoch_id": "epoch_1"},
+            },
+        )
+        mind = server.minds["m_ep"]
+        meta = mind.memory_store.collection.metadata or {}
+        assert meta.get(WORLD_EPOCH_KEY) == "epoch_1"
+
+    @pytest.mark.asyncio
+    async def test_relink_with_new_epoch_releases_resident(self):
+        """relink_mind with a different world_epoch_id releases the resident and rehydrates."""
+        server = MCPServer()
+        await server.mcp.call_tool(
+            "create_mind",
+            {
+                "mind_id": "m_ep2",
+                "entity_id": "e_ep2",
+                "config": {"traits": ["brave"], "world_epoch_id": "old_epoch"},
+            },
+        )
+        assert "m_ep2" in server.minds
+        original = server.minds["m_ep2"]
+        result = await server.mcp.call_tool(
+            "relink_mind",
+            {
+                "mind_id": "m_ep2",
+                "entity_id": "e_ep2_new",
+                "world_epoch_id": "new_epoch",
+            },
+        )
+        response = parse_response(result)
+        assert response["status"] == "relinked"
+        rehydrated = server.minds["m_ep2"]
+        assert rehydrated is not original, "must be a new Mind instance, not the old resident"
+        assert rehydrated.entity_id == "e_ep2_new"
+        assert server.mind_configs["m_ep2"].world_epoch_id == "new_epoch"
+
+    @pytest.mark.asyncio
+    async def test_relink_with_same_epoch_keeps_resident(self):
+        """relink_mind with the same epoch does a simple FK rebind."""
+        server = MCPServer()
+        await server.mcp.call_tool(
+            "create_mind",
+            {
+                "mind_id": "m_ep3",
+                "entity_id": "e_ep3",
+                "config": {"traits": [], "world_epoch_id": "same_epoch"},
+            },
+        )
+        original_mind = server.minds["m_ep3"]
+        await server.mcp.call_tool(
+            "relink_mind",
+            {
+                "mind_id": "m_ep3",
+                "entity_id": "e_ep3_new",
+                "world_epoch_id": "same_epoch",
+            },
+        )
+        assert server.minds["m_ep3"] is original_mind
+        assert server.minds["m_ep3"].entity_id == "e_ep3_new"
+
+    @pytest.mark.asyncio
+    async def test_relink_with_new_epoch_restores_resident_on_not_found(self):
+        """When relink evicts the resident for a new epoch but finds no collection,
+        the evicted mind is restored and the response is not_found."""
+        server = MCPServer()
+        await server.mcp.call_tool(
+            "create_mind",
+            {
+                "mind_id": "m_ep4",
+                "entity_id": "e_ep4",
+                "config": {"traits": ["shy"], "world_epoch_id": "epoch_a"},
+            },
+        )
+        original = server.minds["m_ep4"]
+        original.memory_store.drop_collection()
+
+        result = parse_response(
+            await server.mcp.call_tool(
+                "relink_mind",
+                {
+                    "mind_id": "m_ep4",
+                    "entity_id": "e_ep4",
+                    "world_epoch_id": "epoch_b",
+                },
+            )
+        )
+        assert result["status"] == "not_found"
+        assert server.minds["m_ep4"] is original, "evicted resident must be restored on not_found"
+
+
 class TestDecideActionTelemetry:
     """decide_action reports what the decision cost (NPC-175).
 

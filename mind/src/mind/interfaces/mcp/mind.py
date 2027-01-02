@@ -162,6 +162,7 @@ class Mind:
             collection_name=f"mind_{mind_id}",
             embedding_model=config.embedding_model,
             storage_path=config.memory_storage_path,
+            world_epoch_id=config.world_epoch_id,
         )
 
         # Seed initial long-term memories. No importance and no timestamp: these
@@ -222,6 +223,7 @@ class Mind:
             collection_name=f"mind_{mind_id}",
             embedding_model=config.embedding_model,
             storage_path=config.memory_storage_path,
+            world_epoch_id=config.world_epoch_id,
         )
 
         # Initialize pipeline. Threading retrieval_weights here as well as in
