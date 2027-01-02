@@ -127,10 +127,11 @@ def _extract_conversation_observations(
     conversations = []
     for event in events:
         if event.event_type == MindEventType.INTERACTION_OBSERVATION:
-            if not isinstance(event.payload, dict) or CONVERSATION_MARKER_FIELD not in event.payload:
-                logger.debug(
-                    f"[{entity_id}] Skipping non-conversation interaction observation"
-                )
+            if (
+                not isinstance(event.payload, dict)
+                or CONVERSATION_MARKER_FIELD not in event.payload
+            ):
+                logger.debug(f"[{entity_id}] Skipping non-conversation interaction observation")
                 continue
             try:
                 conv_obs = ConversationObservation.model_validate(event.payload)
