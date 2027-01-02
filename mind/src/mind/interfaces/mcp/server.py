@@ -242,15 +242,55 @@ class MCPServer:
         # is not small: traits and personality_dimensions are client-sized and retained.
         # See _config_to_record for the per-field accounting.
         #
-        # Scope: process-local. It restores fidelity across an EVICTION; across a
-        # server RESTART the map is empty and the client must supply the location
-        # itself. See _config_for.
+        # Scope: process-local cache. Persisted to a JSON sidecar at create_mind so
+        # fidelity survives a server restart (NPC-1032). _config_for loads the sidecar
+        # into this map on first access after a restart. See _config_for.
         self.mind_configs: dict[str, MindConfig] = {}
 
         # Create MCP server
         self.mcp = FastMCP(name)
 
         self._register_tools_and_resources()
+
+    @staticmethod
+    def _config_sidecar_path(storage_path: str, mind_id: str) -> str:
+        """Path to the persisted MindConfig JSON sidecar for a mind."""
+        return os.path.join(storage_path, f"mind_config_{mind_id}.json")
+
+    @staticmethod
+    def _persist_config_for(mind_id: str, config: MindConfig) -> None:
+        """Write a MindConfig to a JSON sidecar alongside its ChromaDB storage.
+
+        The sidecar is what closes the fidelity gap across a server restart:
+        without it, _config_for falls back to MindConfig(traits=[]) and the
+        rehydrated mind is a personality-less stranger (NPC-1032).
+        """
+        path = MCPServer._config_sidecar_path(config.memory_storage_path, mind_id)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(config.model_dump_json(indent=2))
+
+    @staticmethod
+    def _load_persisted_config(storage_path: str, mind_id: str) -> MindConfig | None:
+        """Load a MindConfig from its JSON sidecar, or None if absent."""
+        path = MCPServer._config_sidecar_path(storage_path, mind_id)
+        if not os.path.isfile(path):
+            return None
+        try:
+            with open(path, encoding="utf-8") as f:
+                return MindConfig.model_validate_json(f.read())
+        except Exception:
+            logger.warning(f"Failed to load persisted config from {path!r}; ignoring")
+            return None
+
+    @staticmethod
+    def _delete_persisted_config(storage_path: str, mind_id: str) -> None:
+        """Remove the persisted MindConfig sidecar, if it exists."""
+        path = MCPServer._config_sidecar_path(storage_path, mind_id)
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
 
     @staticmethod
     def _config_to_record(config: MindConfig) -> MindConfig:
@@ -297,59 +337,36 @@ class MCPServer:
         """Resolve the MindConfig to use for a non-resident mind.
 
         Precedence, strongest first:
-          1. The config this server recorded for the mind. It wins even when the caller
-             also supplies a path: a disagreeing caller path is a client error, not a
-             relocation instruction, because this server has no move operation.
-             The record has two provenances under one authority level. create_mind
-             writes the config the mind was actually built with; relink_mind's restart
-             branch writes back the case-2 reconstruction below (the caller's path plus
-             defaults for everything else). Only the path affects addressing and it is
-             the caller's own value either way, so the distinction is invisible today -
-             but a recorded entry is not always a creating config, and the fidelity
-             caveat on case 2 survives into any entry that came from it.
+          1. The config this server recorded for the mind (in-memory). It wins even
+             when the caller also supplies a path: a disagreeing caller path is a
+             client error, not a relocation instruction.
+          1b. A persisted JSON sidecar written at create_mind time (NPC-1032). This
+              closes the fidelity gap across a server restart: the sidecar carries
+              the full creating config, so a restarted server recovers traits,
+              personality_dimensions, llm_model, embedding_model, remark_catalogue,
+              and dimensions — not just the storage path.
           2. A default config pointed at the caller-supplied memory_storage_path.
-             This is the server-restart path: the map is empty, and the caller is the
-             only remaining witness to where the collection lives.
-          3. A fully default config, i.e. today's behavior for a caller that supplies
-             nothing.
-
-        Case 3 stays a genuine gap rather than a safe default: a mind created on a
-        custom path with no path supplied here is unreachable, and relink_mind reports
-        "not_found" honestly instead of mis-probing.
-
-        Case 2 closes addressability across a restart but NOT fidelity: only the path
-        crosses the process boundary, so a mind whose creating config set a non-default
-        embedding_model, llm_model, traits, or personality_dimensions is rehydrated
-        with the defaults for those. For embedding_model that is the silent-mismatch
-        failure described on self.mind_configs, so a client that sets a non-default
-        embedding_model must not rely on restart-relink to recover the mind.
+             The restart fallback when no sidecar exists (e.g. a mind created before
+             this feature). Closes addressability but not fidelity.
+          3. A fully default config. A genuine gap, not a safe default.
         """
         recorded = self.mind_configs.get(mind_id)
         if recorded is not None:
-            # Compare normalized, so "./db", "db" and "db/" - the same directory spelled
-            # three ways - do not trip the warning. A diagnostic that cries wolf on a
-            # caller who agrees with the record gets filtered out by that client before
-            # the stale-path case it exists for ever arrives, which is worse than no
-            # warning at all.
-            #
-            # normpath is purely textual, and deliberately so: it collapses "." and
-            # redundant separators without touching the filesystem. It therefore does
-            # NOT equate a symlink with its target, does NOT account for
-            # case-insensitive filesystems, and does NOT equate a relative spelling with
-            # an absolute one. Those still produce a false warning; realpath would fix
-            # the first two at the cost of a filesystem call on every resolve, including
-            # for paths that may not exist.
             if memory_storage_path and os.path.normpath(memory_storage_path) != os.path.normpath(
                 recorded.memory_storage_path
             ):
-                # Discarding the caller's path silently would let a destructive
-                # forget_mind report success over a location the caller never named.
-                # The record still wins - this is diagnosable, not negotiable.
                 logger.warning(
                     f"Ignoring memory_storage_path={memory_storage_path!r} for {mind_id}: "
                     f"recorded config says {recorded.memory_storage_path!r}"
                 )
             return recorded
+
+        # Case 1b: try loading from the persisted sidecar (NPC-1032).
+        probe_path = memory_storage_path or DEFAULT_MEMORY_STORAGE_PATH
+        persisted = self._load_persisted_config(probe_path, mind_id)
+        if persisted is not None:
+            self.mind_configs[mind_id] = persisted
+            return persisted
 
         return MindConfig(
             traits=[],
@@ -386,7 +403,9 @@ class MCPServer:
             # Remember how this mind was built - not just where it lives - so a later
             # relink/forget can address it and rehydrate it faithfully once it is no
             # longer resident (NPC-1023).
-            self.mind_configs[mind_id] = self._config_to_record(config)
+            recorded = self._config_to_record(config)
+            self.mind_configs[mind_id] = recorded
+            self._persist_config_for(mind_id, recorded)
 
             return MindInfoResponse(status="created", mind_id=mind_id, entity_id=entity_id)
 
@@ -802,6 +821,7 @@ class MCPServer:
             # Only forget drops the recorded config - cleanup_mind must keep it so the
             # retained collection stays addressable by a later relink.
             self.mind_configs.pop(mind_id, None)
+            self._delete_persisted_config(storage_path, mind_id)
             return MindInfoResponse(status="forgotten", mind_id=mind_id, entity_id=entity_id)
 
         # === Resources ===
