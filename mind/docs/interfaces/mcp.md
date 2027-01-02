@@ -299,6 +299,8 @@ Verbatim repeats formed in the same place are merged. With three or more memorie
 
 `consolidated_count` is the number of memories taken from the buffer, not the number of rows written.
 
+**Response fields (NPC-2728):** `input_tokens`, `output_tokens`, `total_tokens` report the LLM spend for this call. `budget_ceiling` is the authoritative `CONSOLIDATION_TOKEN_CEILING_PER_DAY` constant so the simulation never needs its own copy. `budget_remaining` and `budget_exceeded` track cumulative spend within the current game day. All fields are present on every response, including errors.
+
 ### cleanup_mind
 
 Releases a mind from memory while **retaining** its persisted collection. Drops the in-memory `Mind` (freeing its pipeline and working state) but deliberately does *not* delete the ChromaDB collection, so a later `relink_mind` can re-attach and recover the mind's long-term memory. Use `forget_mind` to actually erase memory.

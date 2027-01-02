@@ -1710,3 +1710,162 @@ class TestSelectionOutputWireFormat:
         )
 
         assert "query" not in response
+
+
+class TestConsolidationTokenSpendPayload:
+    """consolidate_memories returns the token spend and budget state (NPC-2728).
+
+    The simulation needs to read consolidation cost off the wire so it can track
+    spend against its own budget without hardcoding the ceiling constant. The
+    ceiling is returned in every response so there is a single source of truth.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _isolated_chroma(self, monkeypatch, tmp_path):
+        from chromadb.api.client import SharedSystemClient
+
+        SharedSystemClient.clear_system_cache()
+        monkeypatch.chdir(tmp_path)
+        yield
+        SharedSystemClient.clear_system_cache()
+
+    async def _create_mind_with_memories(self, server, mind_id="mind_cs", n_memories=2):
+        """Create a mind and seed its daily_memories buffer.
+
+        Default is 2 memories — below MIN_MEMORIES_FOR_REFLECTION (3) so the
+        consolidation node skips the LLM call and the offline_llm_boundary
+        fixture stays happy.
+        """
+        from mind.cognitive_architecture.working_memory import FormedMemory
+
+        await server.mcp.call_tool(
+            "create_mind",
+            {
+                "mind_id": mind_id,
+                "entity_id": f"entity_{mind_id}",
+                "config": {"traits": ["curious"]},
+            },
+        )
+        mind = server.minds[mind_id]
+        mind.last_simulation_time = 500
+        for i in range(n_memories):
+            mind.daily_memories.append(
+                FormedMemory(content=f"Memory number {i}", importance=5.0 + i)
+            )
+        return mind
+
+    @pytest.mark.asyncio
+    async def test_consolidation_response_includes_budget_ceiling(self):
+        """budget_ceiling is the unified constant, present on every response."""
+        from mind.constants import CONSOLIDATION_TOKEN_CEILING_PER_DAY
+
+        server = MCPServer()
+        await self._create_mind_with_memories(server)
+
+        result = await server.mcp.call_tool("consolidate_memories", {"mind_id": "mind_cs"})
+        response = parse_response(result)
+
+        assert response["status"] == "success"
+        assert response["budget_ceiling"] == CONSOLIDATION_TOKEN_CEILING_PER_DAY
+
+    @pytest.mark.asyncio
+    async def test_consolidation_response_includes_token_fields(self):
+        """Token spend fields reflect real consolidation usage, not just zeros."""
+        from mind.cognitive_architecture.nodes.memory_consolidation.models import (
+            ConsolidationReport,
+        )
+        from mind.cognitive_architecture.state import StepTokenUsage
+
+        server = MCPServer()
+        await self._create_mind_with_memories(server)
+        mind = server.minds["mind_cs"]
+
+        known_usage = StepTokenUsage(
+            prompt_tokens=120, completion_tokens=30, total_tokens=150, model_calls=1
+        )
+
+        async def fake_consolidate():
+            mind.last_consolidation = ConsolidationReport(usage=known_usage)
+            day = (mind.last_simulation_time or 0) // 1440
+            mind.consolidation_spend = (day, 150)
+            return 2
+
+        mind.consolidate = fake_consolidate
+
+        result = await server.mcp.call_tool("consolidate_memories", {"mind_id": "mind_cs"})
+        response = parse_response(result)
+
+        assert response["status"] == "success"
+        assert response["input_tokens"] == 120
+        assert response["output_tokens"] == 30
+        assert response["total_tokens"] == 150
+
+    @pytest.mark.asyncio
+    async def test_consolidation_response_budget_remaining_decreases(self):
+        """After prior spend, budget_remaining reflects cumulative cost."""
+        from mind.constants import CONSOLIDATION_TOKEN_CEILING_PER_DAY
+
+        server = MCPServer()
+        mind = await self._create_mind_with_memories(server)
+
+        prior_spend = 1500
+        day = (mind.last_simulation_time or 0) // 1440
+        mind.consolidation_spend = (day, prior_spend)
+
+        result = await server.mcp.call_tool("consolidate_memories", {"mind_id": "mind_cs"})
+        response = parse_response(result)
+
+        assert response["budget_remaining"] == (
+            CONSOLIDATION_TOKEN_CEILING_PER_DAY - prior_spend - response["total_tokens"]
+        )
+        assert response["budget_remaining"] < CONSOLIDATION_TOKEN_CEILING_PER_DAY
+        assert response["budget_exceeded"] is False
+
+    @pytest.mark.asyncio
+    async def test_consolidation_error_response_includes_budget_ceiling(self):
+        """Even an error response includes the ceiling so the simulation always
+        has the constant available."""
+        from mind.constants import CONSOLIDATION_TOKEN_CEILING_PER_DAY
+
+        server = MCPServer()
+        result = await server.mcp.call_tool("consolidate_memories", {"mind_id": "nonexistent"})
+        response = parse_response(result)
+
+        assert response["status"] == "error"
+        assert response["budget_ceiling"] == CONSOLIDATION_TOKEN_CEILING_PER_DAY
+        assert response["budget_remaining"] == CONSOLIDATION_TOKEN_CEILING_PER_DAY
+        assert response["total_tokens"] == 0
+
+    @pytest.mark.asyncio
+    async def test_budget_exceeded_flag_when_over_ceiling(self):
+        """When cumulative spend exceeds the ceiling, budget_exceeded is True."""
+        from mind.constants import CONSOLIDATION_TOKEN_CEILING_PER_DAY
+
+        server = MCPServer()
+        await self._create_mind_with_memories(server)
+        mind = server.minds["mind_cs"]
+
+        # Simulate prior spend exceeding the ceiling
+        day = (mind.last_simulation_time or 0) // 1440
+        mind.consolidation_spend = (day, CONSOLIDATION_TOKEN_CEILING_PER_DAY + 100)
+
+        result = await server.mcp.call_tool("consolidate_memories", {"mind_id": "mind_cs"})
+        response = parse_response(result)
+
+        assert response["budget_exceeded"] is True
+        assert response["budget_remaining"] == 0
+
+    @pytest.mark.asyncio
+    async def test_budget_ceiling_is_the_unified_constant(self):
+        """The ceiling in the response must be the same value used by the node."""
+        from mind.constants import CONSOLIDATION_TOKEN_CEILING_PER_DAY
+
+        assert CONSOLIDATION_TOKEN_CEILING_PER_DAY == 5000
+
+        server = MCPServer()
+        await self._create_mind_with_memories(server)
+
+        result = await server.mcp.call_tool("consolidate_memories", {"mind_id": "mind_cs"})
+        response = parse_response(result)
+
+        assert response["budget_ceiling"] == 5000
