@@ -30,12 +30,14 @@ from mind.interfaces.mcp.server import (
 
 
 class TestSettingSourcesFlag:
-    def test_setting_sources_is_in_command(self):
+    @patch("mind.apis.subscription_llm.find_claude_cli", return_value="/usr/bin/claude")
+    def test_setting_sources_is_in_command(self, _mock_cli):
         llm = ClaudeSubscriptionChatModel()
         command = llm._command("system prompt", None)
         assert "--setting-sources=" in command
 
-    def test_setting_sources_coexists_with_other_sandbox_flags(self):
+    @patch("mind.apis.subscription_llm.find_claude_cli", return_value="/usr/bin/claude")
+    def test_setting_sources_coexists_with_other_sandbox_flags(self, _mock_cli):
         llm = ClaudeSubscriptionChatModel()
         command = llm._command("system prompt", None)
         sandbox_flags = {"--tools=", "--setting-sources=", "--safe-mode", "--strict-mcp-config"}
