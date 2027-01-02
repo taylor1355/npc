@@ -754,6 +754,8 @@ class MCPServer:
                 self.mind_configs[mind_id] = self._config_to_record(config)
                 return MindInfoResponse(status="relinked", mind_id=mind_id, entity_id=entity_id)
 
+            if evicted is not None:
+                self.minds[mind_id] = evicted
             return MindInfoResponse(status="not_found", mind_id=mind_id, entity_id=entity_id)
 
         @self.mcp.tool()
