@@ -17,13 +17,12 @@ import pytest
 
 from mind.apis.subscription_llm import ClaudeSubscriptionChatModel
 from mind.cognitive_architecture.observations import MindEvent, MindEventType
-from mind.interfaces.mcp.main import _uvicorn_server, create_starlette_app, main
+from mind.interfaces.mcp.main import create_starlette_app, main
 from mind.interfaces.mcp.server import (
     CONVERSATION_MARKER_FIELD,
     MCPServer,
     _extract_conversation_observations,
 )
-
 
 # ---------------------------------------------------------------------------
 # 1. --setting-sources= present in _command()
@@ -162,11 +161,13 @@ class TestNonConversationFastSkip:
 
     def test_escalation_payload_skipped_without_validation_error(self, caplog):
         """An EscalationObservation-shaped payload should not trigger Pydantic."""
-        event = self._event({
-            "interaction_id": "esc_1",
-            "interaction_name": "escalation",
-            "escalation_type": "help",
-        })
+        event = self._event(
+            {
+                "interaction_id": "esc_1",
+                "interaction_name": "escalation",
+                "escalation_type": "help",
+            }
+        )
         with caplog.at_level(logging.DEBUG):
             result = _extract_conversation_observations([event], "entity_test")
         assert result == []
@@ -174,22 +175,24 @@ class TestNonConversationFastSkip:
 
     def test_conversation_with_marker_still_validates(self, caplog):
         """A payload WITH conversation_history still goes through validation."""
-        event = self._event({
-            "interaction_id": "conv_1",
-            "interaction_name": "conversation",
-            CONVERSATION_MARKER_FIELD: [
-                {
-                    "speaker_id": "npc_a",
-                    "speaker_name": "Alice",
-                    "message": "Hi",
-                    "timestamp": 1,
-                    "is_system": False,
-                    "id": "msg_1",
-                }
-            ],
-            "participants": ["npc_a"],
-            "initiator_id": "npc_a",
-        })
+        event = self._event(
+            {
+                "interaction_id": "conv_1",
+                "interaction_name": "conversation",
+                CONVERSATION_MARKER_FIELD: [
+                    {
+                        "speaker_id": "npc_a",
+                        "speaker_name": "Alice",
+                        "message": "Hi",
+                        "timestamp": 1,
+                        "is_system": False,
+                        "id": "msg_1",
+                    }
+                ],
+                "participants": ["npc_a"],
+                "initiator_id": "npc_a",
+            }
+        )
         with caplog.at_level(logging.DEBUG):
             result = _extract_conversation_observations([event], "entity_test")
         assert len(result) == 1
@@ -236,7 +239,6 @@ class TestProviderTimeoutInDecideAction:
         )
 
         mind = server.minds["m1"]
-        original_process = mind.pipeline.process
 
         async def timeout_process(state):
             raise TimeoutError("Claude CLI exceeded 45 s")
